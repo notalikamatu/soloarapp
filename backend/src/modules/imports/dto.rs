@@ -108,6 +108,7 @@ pub struct ImportResponse {
     pub auction_status: String,
     pub auction_batch_id: Uuid,
     pub batch_name: String,
+    pub batch_reference_code: Option<String>,
     pub batch_status: String,
     pub original_file_id: Uuid,
     pub original_filename: String,

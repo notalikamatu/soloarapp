@@ -156,17 +156,23 @@ pub fn resolve_export_filename(
     pattern: &str,
     original_stem: &str,
     auction_code: &str,
+    batch_code: Option<&str>,
     username: Option<&str>,
     format: ExportFileFormat,
 ) -> String {
     let date_token = Utc::now().format("%Y%m%d").to_string();
     let user_token = username.unwrap_or("all");
+    let resolved_batch_code = batch_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(auction_code);
 
     let raw_base = match custom_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => custom.to_string(),
         None => pattern
             .replace("{original_name}", original_stem)
             .replace("{auction_code}", auction_code)
+            .replace("{batch_code}", resolved_batch_code)
             .replace("{date}", &date_token)
             .replace("{username}", user_token),
     };

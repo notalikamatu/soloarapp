@@ -213,6 +213,7 @@ pub async fn find_bid_sheet_meta(
             imp.id AS import_id,
             b.auction_id,
             imp.auction_batch_id,
+            b.reference_code AS batch_reference_code,
             orig.original_filename,
             imp.worksheet_name,
             imp.working_headers,
@@ -1003,6 +1004,7 @@ pub async fn list_customer_submitted_files(
             a.title AS auction_title,
             a.status AS auction_status,
             imp.auction_batch_id,
+            ab.reference_code AS batch_reference_code,
             orig.original_filename,
             imp.worksheet_name,
             bi.customer_id,
@@ -1021,6 +1023,7 @@ pub async fn list_customer_submitted_files(
         JOIN bids b ON b.id = bi.bid_id
         JOIN auction_items ai ON ai.id = bi.auction_item_id
         JOIN imports imp ON imp.id = COALESCE(bi.import_id, ai.import_id)
+        JOIN auction_batches ab ON ab.id = imp.auction_batch_id
         JOIN original_files orig ON orig.id = imp.original_file_id
         JOIN auctions a ON a.id = bi.auction_id
         JOIN users u ON u.id = bi.customer_id
@@ -1051,6 +1054,7 @@ pub async fn list_customer_submitted_files(
             a.title,
             a.status,
             imp.auction_batch_id,
+            ab.reference_code,
             orig.original_filename,
             imp.worksheet_name,
             bi.customer_id,

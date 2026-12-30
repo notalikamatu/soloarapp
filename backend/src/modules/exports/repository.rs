@@ -266,6 +266,7 @@ const EXPORT_SELECT_COLUMNS: &str = r#"
     a.title AS auction_title,
     a.reference_code AS auction_reference_code,
     e.auction_batch_id,
+    b.reference_code AS batch_reference_code,
     e.import_id,
     orig.original_filename AS source_original_filename,
     e.customer_id,
@@ -303,6 +304,7 @@ pub async fn find_export_by_id(pool: &DbPool, export_id: Uuid) -> AppResult<Opti
         SELECT {EXPORT_SELECT_COLUMNS}
         FROM exports e
         JOIN auctions a ON a.id = e.auction_id
+        LEFT JOIN auction_batches b ON b.id = e.auction_batch_id
         LEFT JOIN imports imp ON imp.id = e.import_id
         LEFT JOIN original_files orig ON orig.id = imp.original_file_id
         LEFT JOIN users cu ON cu.id = e.customer_id
@@ -352,6 +354,7 @@ pub async fn list_exports(
         SELECT {EXPORT_SELECT_COLUMNS}
         FROM exports e
         JOIN auctions a ON a.id = e.auction_id
+        LEFT JOIN auction_batches b ON b.id = e.auction_batch_id
         LEFT JOIN imports imp ON imp.id = e.import_id
         LEFT JOIN original_files orig ON orig.id = imp.original_file_id
         LEFT JOIN users cu ON cu.id = e.customer_id

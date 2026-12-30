@@ -160,6 +160,7 @@ pub struct AuctionBatchRow {
     pub id: Uuid,
     pub auction_id: Uuid,
     pub batch_name: String,
+    pub reference_code: Option<String>,
     pub batch_date: Option<NaiveDate>,
     pub status: String,
     pub published_at: Option<DateTime<Utc>>,

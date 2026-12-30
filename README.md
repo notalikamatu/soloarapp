@@ -73,13 +73,14 @@ Shared buttons, inputs, alerts, selectors, and calendar controls.
 | Domain | Capabilities |
 | --- | --- |
 | **Authentication & Users** | Cookie-based server-side sessions (`HttpOnly`), CSRF double-submit protection, Argon2id password hashing, customer self-registration with Resend email verification, password reset links, admin account lifecycle (create admin/customer, suspend/reactivate, session revocation), and `bootstrap-admin` CLI. |
-| **Auctions & Access Control** | Draft → Published → Closed → Archived lifecycle, daily auction batches, public vs. invite-only customer allowlists, live KPI dashboard, and interactive bid/revenue analytics. |
-| **Excel/CSV Import Workspace** | Drag-and-drop `.xlsx`/`.xls`/`.csv` upload with immutable original file retention, worksheet switching, in-browser spreadsheet editor (add/rename/remove columns, add/edit rows), auto-mapping (`Listing Id`, `Unit Offer Price`, OEM, Disposition, Description, Qty), saved mapping templates, duplicate detection, and format conversion. |
-| **Customer Excel-Grid Bidding** | File-by-file spreadsheet bidding interface mirroring uploaded Verizon sheets with editable `Unit Offer Price`, auto-saved drafts, optional offline filled-sheet upload, per-file or bulk submission, pre-close bid revisions with history, and downloadable customer bid files with username tracking. |
+| **Auctions & Access Control** | Draft → Published → Closed → Archived lifecycle, daily auction batches with optional auto-uppercased batch `reference_code` for file naming, single-active-batch enforcement (creating a new batch auto-closes prior open batches), admin **Close** & **Reopen** batch controls (with bid locking/unlocking), public vs. invite-only customer allowlists, live KPI dashboard, and interactive bid/revenue analytics. |
+| **Excel/CSV Import Workspace** | Drag-and-drop single or multi-file `.xlsx`/`.xls`/`.csv` upload with immutable original file retention, multi-sheet extraction & bulk publish at a go, in-browser spreadsheet editor (add/rename/remove columns, add/edit rows), auto-mapping (`Listing Id`, `Unit Offer Price`, OEM, Disposition, Description, Qty), saved mapping templates, duplicate detection, and batch-coded format conversion (`version=bid_sheet` for bidders). |
+| **Customer Excel-Grid Bidding** | Newest-batch-only file-by-file spreadsheet workspace mirroring uploaded Verizon sheets with editable `Unit_Offer_Price`, standardized 9-column display (`Listing Id` through `Code` = `N/A`, `Sales Customer`), auto-saved drafts, optional offline filled-sheet upload, per-file or bulk submission, pre-close bid revisions with history, and batch-coded downloadable bid files. |
 | **Statistical Price Guard** | Deterministic (non-AI/ML) 3-tier historical pricing engine (`SKU + Grade` → `Description + Grade` → `Category + Grade`) using IQR fences, ±35% fallback bounds, and decimal-shift typo detection to flag mispriced bids inline before submission and highlight outliers for administrators. |
-| **Bid Aggregation & Invisible Deductions** | Real-time highest-bid aggregation per `Listing Id`, earliest-timestamp tie breaking with admin manual overrides, configurable auction-wide or per-file fixed dollar deductions (with Option A safety skip when bid ≤ deduction), and automatic add-back upon Verizon award reconciliation. |
-| **Exports & Winner Reconciliation** | Custom-named CSV/Excel exports (aggregated highest-bid workbook or individual customer sheets), column exclusion builder with persisted admin defaults, immutable `highest_bid_snapshots`, and Verizon Won-Bids uploader to match individual customer winners and populate `/customer/history`. |
-| **Immutable Audit Console** | PostgreSQL trigger-protected append-only `audit_logs` recording auth, security, admin mutations, imports, bid diffs, deductions, exports, and winner matching with search, category/severity filters, forensic detail drawer, and CSV/Excel export. |
+| **Bid Aggregation & Invisible Deductions** | Strictly batch-scoped highest-bid aggregation per `Listing Id` using the canonical 9-column WESS layout (`Listing Id`, `OEM`, `SKU`, `Description`, `Disposition`, `Quantity`, `Unit_Offer_Price`, `Code`, `Sales Customer`), offline client bid-file uploads with automatic client name detection from filenames, earliest-timestamp tie breaking with manual winner & Verizon price overrides, configurable auction-wide / per-file / per-bidder fixed dollar deductions (with Option A safety skip when bid ≤ deduction), and automatic add-back upon Verizon award reconciliation. |
+| **Exports & Winner Reconciliation** | Batch-scoped custom-named CSV/Excel exports (WESS File, Verizon Sheet, consolidated highest-bid workbook, or individual customer sheets) with `{batch_code}` / batch `reference_code` file naming, column exclusion builder with persisted admin defaults, immutable `highest_bid_snapshots`, multi-file Verizon Won-Bids uploader to match winners, per-winner Excel **Award Invoices** with live formulas, and customer `/customer/history` reconciliation. |
+| **Live Batch Notifications** | Real-time customer in-app notification inbox (`NotificationBell` with unread badge, live toasts, and automatic bidding workspace sync) paired with asynchronous Resend email alerts whenever an authorized batch opens, reopens, or closes. |
+| **Immutable Audit Console** | PostgreSQL trigger-protected append-only `audit_logs` recording auth, security, admin mutations, batch transitions, imports, bid diffs, offline uploads, deductions, exports, and winner matching with search, category/severity filters, forensic detail drawer, and CSV/Excel export. |
 
 ---
 
@@ -88,9 +89,9 @@ Shared buttons, inputs, alerts, selectors, and calendar controls.
 | Layer | Technology |
 | --- | --- |
 | **Backend API & Workers** | Rust (2021 edition), Axum 0.8, Tokio 1, Serde, Tower / Tower-HTTP 0.6, `rust_decimal`, `argon2`, `calamine`, `rust_xlsxwriter`, `csv` |
-| **Database** | PostgreSQL 17, SQLx 0.8 (13 paired reversible `.up.sql` / `.down.sql` migrations, `pg_trgm`, `rust_decimal`) |
+| **Database** | PostgreSQL 17, SQLx 0.8 (15 paired reversible `.up.sql` / `.down.sql` migrations, `pg_trgm`, `rust_decimal`) |
 | **API Documentation** | `utoipa` 5 + vendored Swagger UI (`/swagger-ui`, `/api-docs/openapi.json`) |
-| **Transactional Email** | Resend HTTP API (`POST /emails`) with zero-config development log fallback |
+| **Transactional Email** | Resend HTTP API (`POST /emails`) for verification, password resets, account notices, and batch open/reopen/close alerts (with zero-config dev log fallback) |
 | **Frontend** | Next.js 16 (App Router, standalone output), React 19, TypeScript 5, Tailwind CSS v4, Motion (`motion/react`), Lucide icons, Zod |
 | **Infrastructure** | Docker Compose, Nginx 1.27 reverse proxy (auth rate limiting + TLS production template) |
 
@@ -119,7 +120,7 @@ Shared buttons, inputs, alerts, selectors, and calendar controls.
 │   ├── Dockerfile
 │   ├── build.rs                      # Triggers recompilation when SQL migrations change
 │   ├── .env.example
-│   ├── migrations/                   # 13 paired reversible SQLx migrations (26 SQL files)
+│   ├── migrations/                   # 15 paired reversible SQLx migrations (30 SQL files)
 │   ├── src/
 │   │   ├── main.rs                   # HTTP API entry point (auction-backend)
 │   │   ├── lib.rs                    # Shared tracing initialization & graceful shutdown
@@ -129,11 +130,11 @@ Shared buttons, inputs, alerts, selectors, and calendar controls.
 │   │   ├── config/                   # Typed env settings, PostgreSQL pool & migrator
 │   │   ├── api/                      # Router, middleware, JSON extractors, errors, OpenAPI
 │   │   ├── modules/                  # Domain modules: auth, users, auctions, inventory,
-│   │   │                             #   imports, bidding, pricing, exports, results, audit,
-│   │   │                             #   notifications, reports
+│   │   │                             #   imports, bidding, bidders, pricing, exports,
+│   │   │                             #   results, audit, notifications, reports
 │   │   ├── shared/                   # ErrorCode, AppError, ApiResponse, Pagination, EmailService
 │   │   └── workers/                  # PostgreSQL-backed ImportWorker & ExportWorker
-│   └── tests/                        # 9 integration & unit test suites
+│   └── tests/                        # 10 integration & unit test suites
 ├── frontend/                         # Next.js 16 Admin & Customer web application
 │   ├── app/
 │   │   ├── page.tsx                  # Minimal single-screen split landing & motion auth page
@@ -220,8 +221,8 @@ docker compose up -d --build
 # Backend unit & router integration tests
 cargo test --manifest-path backend/Cargo.toml
 
-# Backend live PostgreSQL integration tests (requires running postgres container)
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/verizon_auction_test \
+# Backend live PostgreSQL integration tests (requires running postgres container; default host port 5433)
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5433/verizon_auction_test \
   cargo test --manifest-path backend/Cargo.toml -- --ignored
 
 # Frontend lint, typecheck & production build

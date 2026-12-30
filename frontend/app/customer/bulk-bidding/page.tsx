@@ -876,7 +876,7 @@ function CustomerBidSheetsWorkspace() {
                   label: isOpenBatch
                     ? `${b.batch_name} (Open)`
                     : `${b.batch_name} (Closed)`,
-                  description: `${isOpenBatch ? "OPEN FOR BIDDING" : "CLOSED · READ-ONLY"} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+                  description: `${isOpenBatch ? "OPEN FOR BIDDING" : "CLOSED · READ-ONLY"}${b.reference_code ? ` · ${b.reference_code}` : ""} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
                 };
               })}
               onValueChange={async (next) => {

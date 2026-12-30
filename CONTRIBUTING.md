@@ -26,7 +26,8 @@ Thank you for contributing to **WessBids**. This guide outlines our development 
   - `model.rs` / `dto.rs` — entities, enums, and serializable request/response schemas.
 - **OpenAPI Registration:** Whenever you add or modify a handler or DTO, register it in [backend/src/api/docs.rs](backend/src/api/docs.rs) so `/swagger-ui` and `/api-docs/openapi.json` stay accurate.
 - **Financial Precision:** Always represent currency amounts with PostgreSQL `NUMERIC` and Rust `rust_decimal::Decimal`. Never use `f32`/`f64` for bid prices, deductions, or totals.
-- **Reversible Migrations:** Every database migration in `backend/migrations/` must include matching `.up.sql` and `.down.sql` files and pass `cargo test --test database -- --ignored`.
+- **Reversible Migrations:** Every database migration in `backend/migrations/` must include matching `.up.sql` and `.down.sql` files, update the expected migration count assertion in [backend/tests/database.rs](backend/tests/database.rs), and pass `cargo test --test database -- --ignored`.
+- **Canonical Columns & Batch Scoping:** Keep batch-scoped filtering (`auction_batch_id`), single-active-batch invariants, batch `reference_code` file naming (`bidders/naming.rs`), and the canonical 9-column WESS schema (`WESS_COLUMNS` in `exports/workbooks.rs`) consistent across imports, bidding, exports, and results.
 - **Audit Logging:** Every mutating administrative or security-sensitive action must append an `audit_logs` record inside the same logical flow with meaningful `category`, `severity`, `action`, and `metadata`.
 - **Zero Warnings:** Code must compile cleanly under `cargo check` and `cargo test` with zero compiler warnings.
 
@@ -67,8 +68,8 @@ Run all checks locally before opening a pull request:
 # 1. Backend tests (0 failures, 0 warnings)
 cargo test --manifest-path backend/Cargo.toml
 
-# 2. Live PostgreSQL integration tests (when touching DB/migrations/repositories)
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/verizon_auction_test \
+# 2. Live PostgreSQL integration tests (when touching DB/migrations/repositories; default Compose port 5433)
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5433/verizon_auction_test \
   cargo test --manifest-path backend/Cargo.toml -- --ignored
 
 # 3. Frontend lint, typecheck & production build (0 errors, 0 warnings)

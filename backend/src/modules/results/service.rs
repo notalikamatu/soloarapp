@@ -869,17 +869,24 @@ pub async fn download_auction_winners(
         .and_then(|s| ExportFileFormat::from_str(s).ok())
         .unwrap_or(ExportFileFormat::Xlsx);
 
-    let auction_slug = auction
-        .reference_code
+    let batch_ref_code = match query.auction_batch_id {
+        Some(bid) => {
+            crate::modules::auctions::repository::find_batch_reference_code(&state.db, bid).await?
+        }
+        None => None,
+    };
+
+    let scope_slug = batch_ref_code
         .as_deref()
         .map(sanitize_filename_token)
+        .or_else(|| auction.reference_code.as_deref().map(sanitize_filename_token))
         .unwrap_or_else(|| sanitize_filename_token(&sanitize_text(&auction.title, 40)));
 
     let filename = match (&customer_token, internal_mode) {
-        (Some(uname), false) => format!("{auction_slug}_won_{uname}.{}", format.as_str()),
-        (Some(uname), true) => format!("{auction_slug}_won_{uname}_internal.{}", format.as_str()),
-        (None, true) => format!("{auction_slug}_all_winners_internal.{}", format.as_str()),
-        (None, false) => format!("{auction_slug}_all_winners.{}", format.as_str()),
+        (Some(uname), false) => format!("{scope_slug}_won_{uname}.{}", format.as_str()),
+        (Some(uname), true) => format!("{scope_slug}_won_{uname}_internal.{}", format.as_str()),
+        (None, true) => format!("{scope_slug}_all_winners_internal.{}", format.as_str()),
+        (None, false) => format!("{scope_slug}_all_winners.{}", format.as_str()),
     };
 
     let sheet = ExportSheetPayload {

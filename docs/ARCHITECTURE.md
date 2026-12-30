@@ -13,9 +13,9 @@ flowchart TD
     Browser["Browser (Admin & Customer Portals)<br/>Next.js 16 · React 19 · Motion"] --> Nginx["Nginx 1.27 Reverse Proxy<br/>TLS · Auth Rate Limiting · Security Headers"]
     Nginx -->|"/"| Frontend["Next.js Standalone Server<br/>(Port 3000)"]
     Nginx -->|"/api/v1/*, /health, /ready"| Backend["Rust Axum API (auction-backend)<br/>(Port 8080)"]
-    Backend --> PG[("PostgreSQL 17<br/>13 Reversible Migrations")]
+    Backend --> PG[("PostgreSQL 17<br/>15 Reversible Migrations")]
     Backend --> Storage[("Object / Local Storage<br/>Immutable Originals & Exports")]
-    Backend --> Resend["Resend HTTP API<br/>Verification & Reset Emails"]
+    Backend --> Resend["Resend HTTP API<br/>Auth, Status & Batch Alerts"]
     Worker["Rust Background Worker<br/>(auction-worker)"] --> PG
     Worker --> Storage
     CLI["Bootstrap CLI<br/>(bootstrap-admin)"] --> PG
@@ -47,7 +47,7 @@ Each domain module under `backend/src/modules/<domain>/` follows a strict layere
 | `model.rs` | Database row entities (`sqlx::FromRow`) and domain enums. |
 | `dto.rs` | Strongly typed request/response DTOs (`serde`, `utoipa::ToSchema`). |
 
-Active implemented modules: `auth`, `users`, `auctions` (includes `analytics.rs`), `inventory`, `imports` (includes `parser.rs`), `bidding`, `bidders` (offline bidders, names, sale details; includes `naming.rs`), `pricing`, `exports` (includes `generator.rs` and `workbooks.rs`), `results` (includes `history.rs` and `invoices.rs`), and `audit`. Reserved placeholder routers (`notifications`, `reports`) exist in the module tree for future milestones.
+Active implemented modules: `auth`, `users`, `auctions` (includes `analytics.rs`), `inventory`, `imports` (includes `parser.rs`), `bidding`, `bidders` (offline bidders, names, sale details; includes `naming.rs`), `pricing`, `exports` (includes `generator.rs` and `workbooks.rs`), `results` (includes `history.rs` and `invoices.rs`), `notifications` (in-app inbox + async Resend batch alerts), and `audit`. A reserved placeholder router (`reports`) exists in the module tree for future milestones.
 
 ### 2.3 HTTP Middleware Pipeline (`backend/src/api/middleware.rs`)
 Requests flow through the following Tower / Axum middleware stack (outermost to innermost):
@@ -103,6 +103,7 @@ All schema changes live in `backend/migrations/` as paired reversible `.up.sql` 
 | 12 | `audit_logs_query_indexes` | Adds composite and GIN/trigram indexes on `audit_logs` for sub-50ms filtering, search, and category aggregations. |
 | 13 | `pricing_guard_config_and_tiers` | Extends `pricing_thresholds`, `price_observations`, and `price_profiles` for 3-tier matching (`sku_grade`, `desc_grade`, `category_grade`), typo detection multipliers, and observation exclusion. |
 | 14 | `offline_bidders_wess_and_award_invoices` | Creates `bidder_profiles`, `sale_details`, and the `ranked_active_bids` view; adds per-bidder deductions, the winner rule, hand-set Verizon prices, awarded quantities, and new export types. |
+| 15 | `batch_reference_code` | Adds optional auto-uppercased `reference_code VARCHAR(64)` to `auction_batches` with unique per-auction partial index `uq_auction_batches_auction_reference_code (auction_id, LOWER(reference_code)) WHERE reference_code IS NOT NULL` for batch-scoped file naming. |
 
 ---
 
@@ -136,7 +137,35 @@ No AI/ML black boxes are used; every warning is deterministic, explainable, and 
      - Lot is flagged in `/admin/bids` with an amber warning badge.
 3. **Immutable Snapshots & Award Add-Back:**
    - Every consolidated export persists `highest_bid_snapshots` containing `original_customer_bid`, `applied_deduction`, and `exported_unit_price`.
-   - When Verizon returns the Won-Bids sheet, `/api/v1/results/match-won-bids` joins on `Listing Id`, resolves the winning customer, and restores `customer_award_price = verizon_won_price + applied_deduction`.
+   - When Verizon returns one or more Won-Bids sheets, `/api/v1/results/match-won-bids` (scoped strictly to the selected `auction_batch_id`) joins on `Listing Id`, resolves the winning customer, and restores `customer_award_price = verizon_won_price + applied_deduction`.
+
+### 4.3 Batch Lifecycle, Single-Active-Batch Invariant & Customer Notifications (`backend/src/modules/auctions/`, `notifications/`)
+1. **Strict Batch Scoping:** Imports, customer bidding, offline client bid uploads, aggregated highest bids, invisible deductions, exports, `highest_bid_snapshots`, Verizon Won-Bids matching, and Award Invoices all scope operations to the chosen `auction_batch_id`.
+2. **Single Active Open Batch (Newest-Batch-Only Bidding):**
+   - Creating a new batch (`POST /api/v1/auctions/{id}/batches`) automatically closes all prior open batches (`draft`, `ready_for_review`, `published`) in that auction and locks their active `bid_items` (`status = 'locked'`), ensuring customers can only bid on the newest active batch.
+   - Customer active-batch selection resolves deterministically via `ORDER BY (status = 'published') DESC, published_at DESC NULLS LAST, created_at DESC, id DESC LIMIT 1`.
+3. **Admin Close & Reopen Lifecycle:**
+   - **Close (`POST /api/v1/auctions/{id}/batches/{batch_id}/close`):** Transitions the batch to `closed`, marks its `auction_items` as `closed`, locks active `bid_items`, records an audit event, and notifies authorized customers.
+   - **Reopen (`POST /api/v1/auctions/{id}/batches/{batch_id}/reopen`):** Allowed when the parent auction is `published`. Automatically closes any other currently `published` batch in the auction, restores the target batch to `published` (and its `closed`/`draft` items to `published`), unlocks `locked` `bid_items` back to `revised` (when `revision_count > 0`) or `submitted`, records an audit event, and notifies authorized customers.
+4. **Transactional In-App + Post-Commit Resend Notifications:**
+   - Inside the same database transaction as batch publish, close, reopen, or auto-close, `notifications::service::enqueue_batch_status_notifications_in_tx` bulk-inserts `notifications` rows for all active, authorized online customers (excluding offline bidder profiles where `bidder_profiles.is_offline = TRUE`).
+   - After `tx.commit()`, `dispatch_batch_emails` spawns an asynchronous `tokio::spawn` task calling `EmailService::send_batch_status_notification` (skipping placeholder `.invalid` addresses) so email latency or provider errors never block or roll back administrative batch actions.
+
+### 4.4 Standardized 9-Column WESS Schema & Batch-Code File Naming (`backend/src/modules/exports/workbooks.rs`, `bidders/naming.rs`)
+1. **Canonical 9-Column Platform Layout (`WESS_COLUMNS`):**
+   - Across bid aggregation tables, customer bid sheets, bidder previews, CSV/Excel exports, and winner downloads, WessBids enforces the exact column names and order:
+     `Listing Id` · `OEM` · `SKU` · `Description` · `Disposition` · `Quantity` · `Unit_Offer_Price` · `Code` · `Sales Customer`
+   - `Code` defaults to **`N/A`** when not supplied in the uploaded workbook; `Unit_Offer_Price` holds the effective offer/net Verizon price; `Sales Customer` carries the winning customer identifier or offline bid filename.
+   - Extra internal calculation columns (`Customer Highest Bid`, `Invisible Deduction`, `Estimated Margin`, `Extended Total`, `Bid Count`, `Runner-Up Price`, `Tie Flag`, `Source File`) are excluded by default in export settings unless explicitly toggled on by an administrator.
+2. **Batch `reference_code` File Naming (`naming::prefix_with_batch_code`):**
+   - Each batch accepts an optional auto-uppercased `reference_code` (up to 64 characters, unique case-insensitively within its auction).
+   - When configured, `prefix_with_batch_code` automatically prefixes batch-scoped artifact stems (avoiding duplicate prefixes when the stem already starts with the code) across:
+     - Converted/bidder sheets (`{BATCH_REF}_{sale}.xlsx`)
+     - Customer bid-file downloads (`{bidder} {BATCH_REF}_{sale}.xlsx`)
+     - WESS & Verizon exports (`{BATCH_REF}_{sale}-WESS.xlsx`, `{BATCH_REF}_{sale}.xlsx`)
+     - Batch-wide consolidated exports & `{batch_code}` filename tokens (`{BATCH_REF}_highest_bids.xlsx`)
+     - Winner snapshots, Verizon winner reports (`{BATCH_REF}_all_winners_internal.xlsx`, `{BATCH_REF}_won_{customer}.xlsx`), and Award Invoices (`{bidder} Award {BATCH_REF}_{sale}.xlsx`)
+   - When a batch has no `reference_code`, filenames fall back gracefully to the auction `reference_code` or Verizon sale code.
 
 ---
 
@@ -148,6 +177,7 @@ No AI/ML black boxes are used; every warning is deterministic, explainable, and 
 - **Session & Route Guards:** `SessionProvider` hydrates from `GET /api/v1/auth/me`; `RoleGuard` restricts `/admin/*` and `/design-system` to `admin` and `/customer/*` to `customer`.
 - **Unified Split Landing & Auth Shell:** [landing-auth-workspace.tsx](../frontend/components/home/landing-auth-workspace.tsx) powers `/`, `/login`, `/register`, `/reset-password`, and `/verify-email` with directional `AnimatePresence` transitions in the left pane and a persistently mounted 3D-tilted, slide-fading SVG bid sheet on the right.
 - **Minimizable AppShell:** [app-shell.tsx](../frontend/components/layout/app-shell.tsx) persists layout mode (`expanded` `240px` ↔ `collapsed` `64px` ↔ `hidden` `0px` Full View) in `localStorage` (`wessbids_sidebar_mode`) using `useSyncExternalStore` and smooth `motion.aside` animations.
+- **Live Customer Notification Bell & Workspace Sync:** [notification-bell.tsx](../frontend/components/layout/notification-bell.tsx) mounts in the customer `AppShell` header, polls `GET /api/v1/notifications/unread-count` every 15 seconds while the tab is visible, raises live toast alerts for newly arrived batch open/reopen/close events, provides a slide-over `Sheet` inbox with All/Unread filters and mark-read actions, and broadcasts `wessbids:batch-status-changed` / `wessbids:select-batch` browser events so `/customer/bulk-bidding` updates live without requiring a manual page refresh.
 
 ### 5.2 Design System Invariants
 All UI components (`frontend/components/ui/`) enforce strict architectural consistency:

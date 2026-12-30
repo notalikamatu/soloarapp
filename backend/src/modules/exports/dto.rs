@@ -100,6 +100,7 @@ pub struct ExportResponse {
     pub auction_title: String,
     pub auction_reference_code: Option<String>,
     pub auction_batch_id: Option<Uuid>,
+    pub batch_reference_code: Option<String>,
     pub import_id: Option<Uuid>,
     pub source_original_filename: Option<String>,
     pub customer_id: Option<Uuid>,

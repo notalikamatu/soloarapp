@@ -41,6 +41,10 @@ fn summarize(rows: &[InvoiceLineRow]) -> Vec<AwardInvoiceResponse> {
         .map(|lines| {
             let first = &lines[0];
             let sale_code = sale_code(first);
+            let scoped_sale = naming::prefix_with_batch_code(
+                first.batch_reference_code.as_deref(),
+                &sale_code,
+            );
             let total: Decimal = lines
                 .iter()
                 .map(|l| l.unit_price * Decimal::from(l.quantity))
@@ -50,7 +54,7 @@ fn summarize(rows: &[InvoiceLineRow]) -> Vec<AwardInvoiceResponse> {
                 customer_id: first.customer_id,
                 bidder: first.bidder.clone(),
                 bill_to_name: first.bill_to_name.clone(),
-                filename: naming::award_invoice_filename(&first.bidder, &sale_code),
+                filename: naming::award_invoice_filename(&first.bidder, &scoped_sale),
                 award_date: invoice_date(first, &sale_code),
                 sale_code,
                 lot_number: first.lot_number.clone(),
@@ -111,7 +115,11 @@ pub async fn download(
         .first()
         .ok_or_else(|| AppError::not_found("No awarded lots were found for this bidder"))?;
     let sale_code = sale_code(first);
-    let filename = naming::award_invoice_filename(&first.bidder, &sale_code);
+    let scoped_sale = naming::prefix_with_batch_code(
+        first.batch_reference_code.as_deref(),
+        &sale_code,
+    );
+    let filename = naming::award_invoice_filename(&first.bidder, &scoped_sale);
     let invoice = AwardInvoice {
         bill_to: first.bill_to_name.clone(),
         date: us_date(invoice_date(first, &sale_code)),

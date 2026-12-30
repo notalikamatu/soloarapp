@@ -164,6 +164,7 @@ fn export_row_to_response(row: ExportRecordRow) -> ExportResponse {
         auction_title: row.auction_title,
         auction_reference_code: row.auction_reference_code,
         auction_batch_id: row.auction_batch_id,
+        batch_reference_code: row.batch_reference_code,
         import_id: row.import_id,
         source_original_filename: row.source_original_filename,
         customer_id: row.customer_id,
@@ -655,8 +656,16 @@ pub async fn create_export(
     };
 
     let mut export_batch_id: Option<Uuid> = payload.auction_batch_id;
-    let mut original_stem = auction_code.clone();
+    let mut batch_reference_code: Option<String> = match export_batch_id {
+        Some(bid) => crate::modules::auctions::repository::find_batch_reference_code(&state.db, bid)
+            .await?,
+        None => None,
+    };
+    let mut original_stem = batch_reference_code
+        .clone()
+        .unwrap_or_else(|| auction_code.clone());
     let mut target_username: Option<String> = None;
+    let mut individual_sale_code: Option<String> = None;
     let mut snapshots_to_persist: Vec<HighestBidSnapshotDraft> = Vec::new();
     let mut final_included_columns: Vec<String> = Vec::new();
     let mut total_row_count = 0_usize;
@@ -686,7 +695,13 @@ pub async fn create_export(
                     ));
                 }
                 export_batch_id = Some(meta.auction_batch_id);
-                original_stem = original_filename_stem(&meta.original_filename);
+                if meta.batch_reference_code.is_some() {
+                    batch_reference_code = meta.batch_reference_code.clone();
+                }
+                original_stem = naming::prefix_with_batch_code(
+                    batch_reference_code.as_deref(),
+                    &original_filename_stem(&meta.original_filename),
+                );
             }
 
             let agg_rows = bidding_repo::fetch_all_aggregated_bids_for_export(
@@ -998,8 +1013,13 @@ pub async fn create_export(
                 ));
             }
             export_batch_id = Some(meta.auction_batch_id);
+            if meta.batch_reference_code.is_some() {
+                batch_reference_code = meta.batch_reference_code.clone();
+            }
             let sale_code = meta.sale_code();
-            original_stem = sale_code.clone();
+            let scoped_sale =
+                naming::prefix_with_batch_code(batch_reference_code.as_deref(), &sale_code);
+            original_stem = scoped_sale.clone();
 
             let rows = bidding_repo::fetch_all_aggregated_bids_for_export(
                 &state.db,
@@ -1029,8 +1049,8 @@ pub async fn create_export(
             final_included_columns = table.headers.clone();
             total_row_count = table.rows.len();
             let stem = match payload.export_type {
-                ExportType::WessSubmission => naming::wess_stem(&sale_code),
-                _ => sale_code,
+                ExportType::WessSubmission => naming::wess_stem(&scoped_sale),
+                _ => scoped_sale,
             };
             submission = Some((table, stem));
             Vec::new()
@@ -1074,7 +1094,16 @@ pub async fn create_export(
                 ));
             }
             export_batch_id = Some(meta.auction_batch_id);
-            original_stem = original_filename_stem(&meta.original_filename);
+            if meta.batch_reference_code.is_some() {
+                batch_reference_code = meta.batch_reference_code.clone();
+            }
+            let scoped_sale =
+                naming::prefix_with_batch_code(batch_reference_code.as_deref(), &meta.sale_code());
+            individual_sale_code = Some(scoped_sale);
+            original_stem = naming::prefix_with_batch_code(
+                batch_reference_code.as_deref(),
+                &original_filename_stem(&meta.original_filename),
+            );
 
             let username = bidding_repo::find_username_by_id(&state.db, customer_id)
                 .await?
@@ -1174,7 +1203,13 @@ pub async fn create_export(
                     ));
                 }
                 export_batch_id = Some(meta.auction_batch_id);
-                original_stem = original_filename_stem(&meta.original_filename);
+                if meta.batch_reference_code.is_some() {
+                    batch_reference_code = meta.batch_reference_code.clone();
+                }
+                original_stem = naming::prefix_with_batch_code(
+                    batch_reference_code.as_deref(),
+                    &original_filename_stem(&meta.original_filename),
+                );
             }
 
             let detail_rows = bidding_repo::fetch_all_bid_details_for_export(
@@ -1263,6 +1298,7 @@ pub async fn create_export(
             stem,
             &original_stem,
             &auction_code,
+            batch_reference_code.as_deref(),
             None,
             format,
         )
@@ -1274,17 +1310,26 @@ pub async fn create_export(
             .filter(|s| !s.is_empty())
             .is_none()
     {
-        build_customer_bid_filename(
-            &original_stem,
-            target_username.as_deref().unwrap_or("customer"),
-            format.as_str(),
-        )
+        if let Some(ref scoped_sale) = individual_sale_code {
+            naming::bidder_sheet_filename(
+                target_username.as_deref().unwrap_or("customer"),
+                scoped_sale,
+                format.as_str(),
+            )
+        } else {
+            build_customer_bid_filename(
+                &original_stem,
+                target_username.as_deref().unwrap_or("customer"),
+                format.as_str(),
+            )
+        }
     } else {
         resolve_export_filename(
             payload.filename.as_deref(),
             &saved_prefs.default_filename_pattern,
             &original_stem,
             &auction_code,
+            batch_reference_code.as_deref(),
             target_username.as_deref(),
             format,
         )

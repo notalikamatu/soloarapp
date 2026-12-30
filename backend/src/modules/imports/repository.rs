@@ -20,6 +20,7 @@ const IMPORT_SELECT_COLUMNS: &str = r#"
     a.status AS auction_status,
     imp.auction_batch_id,
     b.batch_name,
+    b.reference_code AS batch_reference_code,
     b.status AS batch_status,
     imp.original_file_id,
     orig.original_filename,

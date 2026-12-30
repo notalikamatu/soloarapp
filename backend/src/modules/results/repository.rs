@@ -149,6 +149,7 @@ pub async fn list_invoice_lines(
         SELECT
             imp.id AS import_id,
             orig.original_filename,
+            ab.reference_code AS batch_reference_code,
             sd.sale_code,
             sd.lot_number,
             sd.award_date,
@@ -166,6 +167,7 @@ pub async fn list_invoice_lines(
         FROM auction_results ar
         JOIN auctions a ON a.id = ar.auction_id
         JOIN auction_items ai ON ai.id = ar.auction_item_id
+        JOIN auction_batches ab ON ab.id = ai.auction_batch_id
         JOIN imports imp ON imp.id = ai.import_id
         JOIN original_files orig ON orig.id = imp.original_file_id
         JOIN users u ON u.id = ar.winning_customer_id

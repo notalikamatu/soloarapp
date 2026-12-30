@@ -103,6 +103,7 @@ pub struct CustomerWinnerSummaryRow {
 pub struct InvoiceLineRow {
     pub import_id: Uuid,
     pub original_filename: String,
+    pub batch_reference_code: Option<String>,
     pub sale_code: Option<String>,
     pub lot_number: Option<String>,
     /// Date set by an admin.

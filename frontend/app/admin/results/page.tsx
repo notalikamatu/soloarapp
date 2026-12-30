@@ -588,7 +588,7 @@ function AdminResultsConsole() {
               options={batches.map((b) => ({
                 value: b.id,
                 label: b.batch_name,
-                description: `${b.status.toUpperCase()} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+                description: `${b.status.toUpperCase()}${b.reference_code ? ` · ${b.reference_code}` : ""} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
               }))}
               onValueChange={(next) => {
                 if (next === selectedBatchId) return;

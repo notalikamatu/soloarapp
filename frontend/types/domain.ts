@@ -142,6 +142,7 @@ export interface AuctionBatchRecord {
   id: string;
   auction_id: string;
   batch_name: string;
+  reference_code: string | null;
   batch_date: string | null;
   status: BatchStatus;
   published_at: string | null;
@@ -252,6 +253,7 @@ export interface ImportRecord {
   auction_status: AuctionStatus;
   auction_batch_id: string;
   batch_name: string;
+  batch_reference_code: string | null;
   batch_status: BatchStatus;
   original_file_id: string;
   original_filename: string;
@@ -852,6 +854,7 @@ export interface ExportRecord {
   auction_title: string;
   auction_reference_code: string | null;
   auction_batch_id: string | null;
+  batch_reference_code: string | null;
   import_id: string | null;
   source_original_filename: string | null;
   customer_id: string | null;

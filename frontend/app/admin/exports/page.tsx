@@ -415,10 +415,18 @@ function AdminExportsStudio() {
   const selectedStem =
     overview?.sheets.find((s) => s.import_id === selectedImportId)
       ?.original_stem ?? "122126-4I";
+  const batchCodePrefix = selectedBatch?.reference_code
+    ? `${selectedBatch.reference_code}_`
+    : "";
+  const scopedStem =
+    batchCodePrefix &&
+    !selectedStem.toUpperCase().startsWith(batchCodePrefix.toUpperCase())
+      ? `${batchCodePrefix}${selectedStem}`
+      : selectedStem;
   const submissionFilename =
     exportType === "wess_submission"
-      ? `${selectedStem}-WESS.${format}`
-      : `${selectedStem}.${format}`;
+      ? `${scopedStem}-WESS.${format}`
+      : `${scopedStem}.${format}`;
   const needsSheet =
     exportType === "individual_customer" || isSubmissionType(exportType);
 
@@ -628,7 +636,7 @@ function AdminExportsStudio() {
               options={batches.map((b) => ({
                 value: b.id,
                 label: b.batch_name,
-                description: `${b.status.toUpperCase()} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+                description: `${b.status.toUpperCase()}${b.reference_code ? ` · ${b.reference_code}` : ""} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
               }))}
               onValueChange={(next) => {
                 if (next === selectedBatchId) return;
@@ -662,7 +670,12 @@ function AdminExportsStudio() {
                   </h2>
                 </div>
                 {selectedBatch ? (
-                  <Badge variant="secondary">Batch: {selectedBatch.batch_name}</Badge>
+                  <Badge variant="secondary">
+                    Batch: {selectedBatch.batch_name}
+                    {selectedBatch.reference_code
+                      ? ` (${selectedBatch.reference_code})`
+                      : ""}
+                  </Badge>
                 ) : null}
               </div>
 
@@ -823,7 +836,9 @@ function AdminExportsStudio() {
                     isSubmissionType(exportType)
                       ? submissionFilename
                       : selectedImportId
-                      ? `${overview?.sheets.find((s) => s.import_id === selectedImportId)?.original_stem ?? "122126-4I"}_verizon_submit`
+                      ? `${scopedStem}_verizon_submit`
+                      : selectedBatch?.reference_code
+                      ? `${selectedBatch.reference_code}_highest_bids`
                       : "Verizon_Daily_Highest_Bids"
                   }
                   onValueChange={setCustomFilename}
@@ -1157,7 +1172,7 @@ function AdminExportsStudio() {
               id="def-pattern"
               label="Default Filename Pattern"
               required
-              hint="Tokens: {original_name}, {auction_code}, {date}, {username}"
+              hint="Tokens: {original_name}, {batch_code}, {auction_code}, {date}, {username}"
             >
               <Input
                 id="def-pattern"

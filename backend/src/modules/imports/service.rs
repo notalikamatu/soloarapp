@@ -51,6 +51,7 @@ fn row_to_import_response(row: ImportRowRecord) -> AppResult<ImportResponse> {
         auction_status: row.auction_status,
         auction_batch_id: row.auction_batch_id,
         batch_name: row.batch_name,
+        batch_reference_code: row.batch_reference_code,
         batch_status: row.batch_status,
         original_file_id: row.original_file_id,
         original_filename: row.original_filename,
@@ -1992,9 +1993,13 @@ pub async fn export_converted_spreadsheet(
             SpreadsheetFormat::Xlsx.content_type(),
         ),
     };
+    let scoped_sale =
+        naming::prefix_with_batch_code(record.batch_reference_code.as_deref(), &sale_code);
+    let scoped_stem =
+        naming::prefix_with_batch_code(record.batch_reference_code.as_deref(), stem);
     let filename = sanitize_upload_filename(&match version {
-        ExportVersion::BidSheet => format!("{sale_code}.{ext}"),
-        _ => format!("{stem}_{version_suffix}.{ext}"),
+        ExportVersion::BidSheet => format!("{scoped_sale}.{ext}"),
+        _ => format!("{scoped_stem}_{version_suffix}.{ext}"),
     });
 
     let _ = audit_service::record(

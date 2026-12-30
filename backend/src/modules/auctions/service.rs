@@ -152,6 +152,7 @@ fn row_to_batch_response(row: AuctionBatchRow) -> AppResult<AuctionBatchResponse
         id: row.id,
         auction_id: row.auction_id,
         batch_name: row.batch_name,
+        reference_code: row.reference_code,
         batch_date: row.batch_date,
         status,
         published_at: row.published_at,
@@ -422,6 +423,23 @@ pub async fn create_auction(
         }
     }
 
+    let initial_batch_reference_code = match payload
+        .initial_batch_reference_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match normalize_and_validate_reference_code(raw) {
+            Ok(code) => Some(code),
+            Err(mut err) => {
+                err.field = "initial_batch_reference_code".to_string();
+                field_errors.push(err);
+                None
+            }
+        },
+        None => None,
+    };
+
     if !field_errors.is_empty() {
         return Err(AppError::validation_fields(
             "Please review the auction fields",
@@ -496,6 +514,7 @@ pub async fn create_auction(
             &mut tx,
             auction_id,
             batch_name,
+            initial_batch_reference_code.as_deref(),
             payload.initial_batch_date,
             admin.user_id,
         )
@@ -1084,15 +1103,36 @@ pub async fn create_batch(
     auction_id: Uuid,
     payload: CreateBatchRequest,
 ) -> AppResult<AuctionBatchResponse> {
+    let mut field_errors = Vec::new();
     let batch_name = sanitize_text(&payload.batch_name, 120);
     if batch_name.chars().count() < 2 {
+        field_errors.push(FieldError::with_code(
+            "batch_name",
+            "TOO_SHORT",
+            "Batch name must be at least 2 characters",
+        ));
+    }
+
+    let reference_code = match payload
+        .reference_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match normalize_and_validate_reference_code(raw) {
+            Ok(code) => Some(code),
+            Err(err) => {
+                field_errors.push(err);
+                None
+            }
+        },
+        None => None,
+    };
+
+    if !field_errors.is_empty() {
         return Err(AppError::validation_fields(
-            "Invalid batch name",
-            vec![FieldError::with_code(
-                "batch_name",
-                "TOO_SHORT",
-                "Batch name must be at least 2 characters",
-            )],
+            "Please review the batch fields",
+            field_errors,
         ));
     }
 
@@ -1115,10 +1155,24 @@ pub async fn create_batch(
         ));
     }
 
+    if let Some(ref code) = reference_code {
+        if repository::batch_reference_code_exists_in_tx(&mut tx, auction_id, code, None).await? {
+            return Err(AppError::validation_fields(
+                "Batch reference code is already in use for this auction",
+                vec![FieldError::with_code(
+                    "reference_code",
+                    "REFERENCE_CODE_TAKEN",
+                    "Another batch in this auction already uses this reference code",
+                )],
+            ));
+        }
+    }
+
     let batch_id = repository::insert_batch(
         &mut tx,
         auction_id,
         &batch_name,
+        reference_code.as_deref(),
         payload.batch_date,
         admin.user_id,
     )
@@ -1181,6 +1235,7 @@ pub async fn create_batch(
             .metadata(json!({
                 "auction_id": auction_id,
                 "batch_name": batch_name,
+                "reference_code": reference_code,
                 "batch_date": payload.batch_date,
                 "auto_closed_batches": auto_closed_batches
                     .iter()
@@ -1262,6 +1317,39 @@ pub async fn update_batch(
         None => existing.batch_name.clone(),
     };
 
+    let next_ref = match payload.reference_code {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let code = normalize_and_validate_reference_code(trimmed).map_err(|err| {
+                    AppError::validation_fields("Invalid batch reference code", vec![err])
+                })?;
+                if existing.reference_code.as_deref() != Some(code.as_str())
+                    && repository::batch_reference_code_exists_in_tx(
+                        &mut tx,
+                        auction_id,
+                        &code,
+                        Some(batch_id),
+                    )
+                    .await?
+                {
+                    return Err(AppError::validation_fields(
+                        "Batch reference code is already in use for this auction",
+                        vec![FieldError::with_code(
+                            "reference_code",
+                            "REFERENCE_CODE_TAKEN",
+                            "Another batch in this auction already uses this reference code",
+                        )],
+                    ));
+                }
+                Some(code)
+            }
+        }
+        None => existing.reference_code.clone(),
+    };
+
     let next_date = if payload.clear_batch_date.unwrap_or(false) {
         None
     } else if payload.batch_date.is_some() {
@@ -1292,8 +1380,16 @@ pub async fn update_batch(
         _ => existing_status,
     };
 
-    repository::update_batch(&mut tx, auction_id, batch_id, &next_name, next_date, next_status)
-        .await?;
+    repository::update_batch(
+        &mut tx,
+        auction_id,
+        batch_id,
+        &next_name,
+        next_ref.as_deref(),
+        next_date,
+        next_status,
+    )
+    .await?;
 
     audit_service::record_in_tx(
         &mut tx,
@@ -1308,6 +1404,7 @@ pub async fn update_batch(
             .metadata(json!({
                 "auction_id": auction_id,
                 "batch_name": next_name,
+                "reference_code": next_ref,
                 "status": next_status.as_str(),
             })),
     )

@@ -410,7 +410,9 @@ fn submitted_file_row_to_response(row: CustomerSubmittedFileRow) -> CustomerSubm
     let sale_code = row
         .sale_code
         .unwrap_or_else(|| naming::sale_code_from_filename(&row.original_filename));
-    let customer_filename = naming::bidder_sheet_filename(&row.username, &sale_code, "xlsx");
+    let scoped_sale =
+        naming::prefix_with_batch_code(row.batch_reference_code.as_deref(), &sale_code);
+    let customer_filename = naming::bidder_sheet_filename(&row.username, &scoped_sale, "xlsx");
     CustomerSubmittedFileResponse {
         import_id: row.import_id,
         auction_id: row.auction_id,
@@ -1685,7 +1687,9 @@ pub async fn download_customer_bid_file(
             table.to_xlsx()?,
         )
     };
-    let filename = naming::bidder_sheet_filename(&username, &sale_code, normalized_format);
+    let scoped_sale =
+        naming::prefix_with_batch_code(meta.batch_reference_code.as_deref(), &sale_code);
+    let filename = naming::bidder_sheet_filename(&username, &scoped_sale, normalized_format);
 
     let audit_action = if auth.is_admin() && auth.user_id != target_customer_id {
         actions::BID_CUSTOMER_FILE_DOWNLOADED

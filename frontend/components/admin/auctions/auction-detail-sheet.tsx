@@ -56,7 +56,11 @@ import { getErrorMessage } from "@/lib/api";
 import { auctionsApi } from "@/lib/auctions";
 import { usersApi } from "@/lib/users";
 import { cn } from "@/lib/utils";
-import { batchNameSchema, validateWithSchema } from "@/lib/validation";
+import {
+  auctionReferenceCodeSchema,
+  batchNameSchema,
+  validateWithSchema,
+} from "@/lib/validation";
 import type {
   AuctionAccessScope,
   AuctionBatchRecord,
@@ -341,6 +345,7 @@ export function AuctionDetailSheet({
 
   // Batch creation state
   const [newBatchName, setNewBatchName] = React.useState("");
+  const [newBatchRefCode, setNewBatchRefCode] = React.useState("");
   const [newBatchDate, setNewBatchDate] = React.useState<Date | undefined>(
     undefined,
   );
@@ -353,6 +358,7 @@ export function AuctionDetailSheet({
     null,
   );
   const [editBatchName, setEditBatchName] = React.useState("");
+  const [editBatchRefCode, setEditBatchRefCode] = React.useState("");
   const [editBatchDate, setEditBatchDate] = React.useState<Date | undefined>(
     undefined,
   );
@@ -430,15 +436,21 @@ export function AuctionDetailSheet({
     setBatchError(null);
 
     const check = validateWithSchema(batchNameSchema, newBatchName);
-    if (!check.valid || !check.value) return;
+    const refCheck = validateWithSchema(
+      auctionReferenceCodeSchema,
+      newBatchRefCode,
+    );
+    if (!check.valid || !check.value || !refCheck.valid) return;
 
     setIsCreatingBatch(true);
     try {
       await auctionsApi.createBatch(currentDetail.id, {
         batch_name: check.value,
+        reference_code: refCheck.value || undefined,
         batch_date: formatDateToYmd(newBatchDate),
       });
       setNewBatchName("");
+      setNewBatchRefCode("");
       setNewBatchDate(undefined);
       setBatchTouched(false);
       toast({
@@ -457,6 +469,7 @@ export function AuctionDetailSheet({
   function startEditingBatch(batch: AuctionBatchRecord) {
     setEditingBatchId(batch.id);
     setEditBatchName(batch.batch_name);
+    setEditBatchRefCode(batch.reference_code ?? "");
     setEditBatchDate(parseYmdToDate(batch.batch_date));
     setBatchError(null);
   }
@@ -472,6 +485,19 @@ export function AuctionDetailSheet({
       });
       return;
     }
+    const refCheck = validateWithSchema(
+      auctionReferenceCodeSchema,
+      editBatchRefCode,
+    );
+    if (!refCheck.valid) {
+      toast({
+        variant: "destructive",
+        title: "Invalid reference code",
+        description:
+          refCheck.error ?? "Reference code must be 2–64 alphanumeric characters.",
+      });
+      return;
+    }
 
     setBusyBatchId(batch.id);
     setBatchError(null);
@@ -479,6 +505,7 @@ export function AuctionDetailSheet({
       const nextDate = formatDateToYmd(editBatchDate);
       await auctionsApi.updateBatch(currentDetail.id, batch.id, {
         batch_name: check.value,
+        reference_code: refCheck.value ?? "",
         batch_date: nextDate,
         clear_batch_date: !nextDate && Boolean(batch.batch_date),
       });
@@ -658,6 +685,14 @@ export function AuctionDetailSheet({
   const newBatchCheck = validateWithSchema(batchNameSchema, newBatchName);
   const newBatchValidationError =
     batchTouched && !newBatchCheck.valid ? newBatchCheck.error : undefined;
+  const newBatchRefCheck = validateWithSchema(
+    auctionReferenceCodeSchema,
+    newBatchRefCode,
+  );
+  const newBatchRefError =
+    batchTouched && !newBatchRefCheck.valid
+      ? newBatchRefCheck.error
+      : undefined;
 
   const restrictedWithoutCustomers = Boolean(
     currentDetail &&
@@ -1092,7 +1127,7 @@ export function AuctionDetailSheet({
                         </p>
                       </div>
 
-                      <div className="grid gap-3 sm:grid-cols-[1fr_180px]">
+                      <div className="grid gap-3 sm:grid-cols-2">
                         <FormField
                           label="Batch Name"
                           id="new-batch-name"
@@ -1109,6 +1144,33 @@ export function AuctionDetailSheet({
                               newBatchValidationError ? "invalid" : "idle"
                             }
                             onValueChange={setNewBatchName}
+                            onBlur={() => setBatchTouched(true)}
+                          />
+                        </FormField>
+
+                        <FormField
+                          label="Reference Code"
+                          id="new-batch-ref"
+                          error={newBatchRefError}
+                          hint="Optional — used to name files in this batch."
+                        >
+                          <Input
+                            id="new-batch-ref"
+                            value={newBatchRefCode}
+                            sanitizer="referenceCode"
+                            maxLength={64}
+                            placeholder="VZ-1230-B2"
+                            className="font-mono uppercase"
+                            validationState={
+                              newBatchRefError
+                                ? "invalid"
+                                : batchTouched &&
+                                    newBatchRefCode.length > 0 &&
+                                    newBatchRefCheck.valid
+                                  ? "valid"
+                                  : "idle"
+                            }
+                            onValueChange={setNewBatchRefCode}
                             onBlur={() => setBatchTouched(true)}
                           />
                         </FormField>
@@ -1173,7 +1235,7 @@ export function AuctionDetailSheet({
                           <div key={batch.id} className="bg-muted p-4">
                             {isEditing ? (
                               <div className="space-y-3">
-                                <div className="grid gap-3 sm:grid-cols-[1fr_180px]">
+                                <div className="grid gap-3 sm:grid-cols-2">
                                   <FormField
                                     label="Batch Name"
                                     id={`edit-batch-${batch.id}`}
@@ -1184,6 +1246,20 @@ export function AuctionDetailSheet({
                                       sanitizer="text"
                                       maxLength={120}
                                       onValueChange={setEditBatchName}
+                                    />
+                                  </FormField>
+                                  <FormField
+                                    label="Reference Code"
+                                    id={`edit-batch-ref-${batch.id}`}
+                                  >
+                                    <Input
+                                      id={`edit-batch-ref-${batch.id}`}
+                                      value={editBatchRefCode}
+                                      sanitizer="referenceCode"
+                                      maxLength={64}
+                                      placeholder="VZ-1230-B1"
+                                      className="font-mono uppercase"
+                                      onValueChange={setEditBatchRefCode}
                                     />
                                   </FormField>
                                   <FormField
@@ -1226,6 +1302,14 @@ export function AuctionDetailSheet({
                                       <p className="text-sm font-semibold text-foreground">
                                         {batch.batch_name}
                                       </p>
+                                      {batch.reference_code ? (
+                                        <Badge
+                                          variant="outline"
+                                          className="font-mono"
+                                        >
+                                          {batch.reference_code}
+                                        </Badge>
+                                      ) : null}
                                       <Badge
                                         variant={batchStatusVariant(
                                           batch.status,

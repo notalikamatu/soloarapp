@@ -253,6 +253,33 @@ pub fn award_invoice_filename(bidder: &str, sale_code: &str) -> String {
     format!("{} Award {}.xlsx", safe(bidder), safe(sale_code))
 }
 
+/// Prefix a file stem with the batch's reference code when configured, avoiding duplication
+/// when the stem already starts with that reference code.
+pub fn prefix_with_batch_code(batch_reference_code: Option<&str>, stem: &str) -> String {
+    let Some(code) = batch_reference_code
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    else {
+        return stem.to_string();
+    };
+    let safe_code = safe(code);
+    if safe_code.is_empty() {
+        return stem.to_string();
+    }
+    let stem_trimmed = stem.trim();
+    if stem_trimmed.is_empty() {
+        return safe_code;
+    }
+    if stem_trimmed
+        .to_ascii_uppercase()
+        .starts_with(&safe_code.to_ascii_uppercase())
+    {
+        stem_trimmed.to_string()
+    } else {
+        format!("{safe_code}_{stem_trimmed}")
+    }
+}
+
 /// Edit distance, used only to suggest a known bidder for a misspelt filename prefix.
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -330,5 +357,14 @@ mod tests {
         assert_eq!(wess_stem("122226-4T"), "122226-4T-WESS");
         assert_eq!(award_invoice_filename("Mobi", "122226-4T"), "Mobi Award 122226-4T.xlsx");
         assert_eq!(bidder_sheet_filename("a/b\"c", "122226-4T", "csv"), "a_b_c 122226-4T.csv");
+        assert_eq!(prefix_with_batch_code(None, "122226-4T"), "122226-4T");
+        assert_eq!(
+            prefix_with_batch_code(Some("VZ-B1"), "122226-4T"),
+            "VZ-B1_122226-4T"
+        );
+        assert_eq!(
+            prefix_with_batch_code(Some("VZ-B1"), "VZ-B1_122226-4T"),
+            "VZ-B1_122226-4T"
+        );
     }
 }

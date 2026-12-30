@@ -68,6 +68,7 @@ const BATCH_SELECT_COLUMNS: &str = r#"
     b.id,
     b.auction_id,
     b.batch_name,
+    b.reference_code,
     b.batch_date,
     b.status,
     b.published_at,
@@ -483,10 +484,56 @@ pub async fn find_batch_by_id_in_tx(
     Ok(row)
 }
 
+/// Check whether `reference_code` is already used by another batch in the same auction.
+pub async fn batch_reference_code_exists_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+    reference_code: &str,
+    exclude_batch_id: Option<Uuid>,
+) -> AppResult<bool> {
+    let exists: bool = match exclude_batch_id {
+        Some(exclude_id) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM auction_batches WHERE auction_id = $1 AND LOWER(reference_code) = LOWER($2) AND id <> $3)",
+            )
+            .bind(auction_id)
+            .bind(reference_code)
+            .bind(exclude_id)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM auction_batches WHERE auction_id = $1 AND LOWER(reference_code) = LOWER($2))",
+            )
+            .bind(auction_id)
+            .bind(reference_code)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+    };
+    Ok(exists)
+}
+
+/// Fetch a batch's configured `reference_code`, if any.
+pub async fn find_batch_reference_code(
+    pool: &DbPool,
+    batch_id: Uuid,
+) -> AppResult<Option<String>> {
+    let code: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT reference_code FROM auction_batches WHERE id = $1",
+    )
+    .bind(batch_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(code.flatten())
+}
+
 pub async fn insert_batch(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
     batch_name: &str,
+    reference_code: Option<&str>,
     batch_date: Option<NaiveDate>,
     created_by: Uuid,
 ) -> AppResult<Uuid> {
@@ -495,16 +542,18 @@ pub async fn insert_batch(
         INSERT INTO auction_batches (
             auction_id,
             batch_name,
+            reference_code,
             batch_date,
             status,
             created_by
         )
-        VALUES ($1, $2, $3, 'draft', $4)
+        VALUES ($1, $2, $3, $4, 'draft', $5)
         RETURNING id
         "#,
     )
     .bind(auction_id)
     .bind(batch_name)
+    .bind(reference_code)
     .bind(batch_date)
     .bind(created_by)
     .fetch_one(&mut **tx)
@@ -518,6 +567,7 @@ pub async fn update_batch(
     auction_id: Uuid,
     batch_id: Uuid,
     batch_name: &str,
+    reference_code: Option<&str>,
     batch_date: Option<NaiveDate>,
     status: BatchStatus,
 ) -> AppResult<()> {
@@ -526,14 +576,16 @@ pub async fn update_batch(
         UPDATE auction_batches
         SET
             batch_name = $3,
-            batch_date = $4,
-            status = $5
+            reference_code = $4,
+            batch_date = $5,
+            status = $6
         WHERE auction_id = $1 AND id = $2
         "#,
     )
     .bind(auction_id)
     .bind(batch_id)
     .bind(batch_name)
+    .bind(reference_code)
     .bind(batch_date)
     .bind(status.as_str())
     .execute(&mut **tx)

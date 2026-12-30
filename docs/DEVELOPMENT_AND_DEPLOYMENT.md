@@ -34,7 +34,7 @@ docker compose ps postgres
 cd backend
 cp .env.example .env
 ```
-Edit `backend/.env` if needed (defaults connect to `postgres://postgres:postgres@localhost:5432/verizon_auction`).
+Edit `backend/.env` if needed. Note that `docker-compose.yml` binds PostgreSQL to host port `${POSTGRES_PORT:-5433}` by default to avoid colliding with a local PostgreSQL installation on `5432`—match `DATABASE_URL` / `TEST_DATABASE_URL` in `backend/.env` to whichever port your PostgreSQL instance listens on.
 
 Run migrations either via `sqlx-cli`:
 ```bash
@@ -85,9 +85,9 @@ pnpm dev
 
 ## 3. Transactional Email (Resend)
 
-WessBids sends verification links, password reset links, and account status notices via Resend (`POST https://api.resend.com/emails`).
+WessBids sends verification links, password reset links, account status notices, and **batch open / reopen / close alerts** to authorized online customers via Resend (`POST https://api.resend.com/emails`). Offline bidder profiles (`is_offline = TRUE`) and `.invalid` placeholder addresses are automatically skipped.
 
-- **Development without `RESEND_API_KEY`:** Leaving `RESEND_API_KEY` blank in `APP_ENV=development` enables a zero-config dev fallback—the backend logs the exact clickable verification/reset URL (with the raw `?token=...` value) to the terminal so you can test registration and resets locally.
+- **Development without `RESEND_API_KEY`:** Leaving `RESEND_API_KEY` blank in `APP_ENV=development` enables a zero-config dev fallback—the backend logs the exact clickable verification/reset/batch URL (with the raw `?token=...` value where applicable) to the terminal so you can test registration, resets, and batch notifications locally.
 - **Production / Live Email Delivery:** Set `RESEND_API_KEY`, a verified `EMAIL_FROM` domain address (e.g., `WessBids <noreply@yourdomain.com>`), and your public `APP_BASE_URL` (e.g., `https://wessbids.yourdomain.com`).
 
 > **Important Token Note:** Always paste the **raw verification token** from the Resend email or backend dev log (43 URL-safe characters). Never paste the 64-character hex `token_hash` stored in PostgreSQL.
@@ -142,24 +142,26 @@ WessBids sends verification links, password reset links, and account status noti
 Run from `backend/`:
 
 ```bash
-sqlx migrate run       # Apply all pending migrations (01 through 13)
+sqlx migrate run       # Apply all pending migrations (01 through 15)
 sqlx migrate info      # Inspect applied vs pending migration status
 sqlx migrate revert    # Roll back the most recently applied migration
 ```
 
-Always create paired `.up.sql` and `.down.sql` files (`sqlx migrate add -r <description>`) and verify round-trip rollback via `cargo test --test database -- --ignored`.
+Always create paired `.up.sql` and `.down.sql` files (`sqlx migrate add -r <description>`), update the expected migration count in `backend/tests/database.rs`, and verify round-trip rollback via `cargo test --test database -- --ignored`.
 
 ---
 
 ## 6. Testing & Verification
 
-### Backend Tests (9 Test Suites)
+### Backend Tests (10 Test Suites)
 ```bash
-# Fast unit, parser, statistical guard, deduction, and HTTP router tests (no DB required)
+# Fast unit, parser, naming, statistical guard, deduction, and HTTP router tests (no DB required)
 cargo test --manifest-path backend/Cargo.toml
 
-# Full live PostgreSQL integration tests (migrations, auth lifecycle, auctions, imports, audit logs)
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/verizon_auction_test \
+# Full live PostgreSQL integration tests (migrations, auth lifecycle, auctions, imports,
+# bidding, offline bids & invoices, pricing/analytics/history, audit logs)
+# Use port 5433 if running Docker Compose's default POSTGRES_PORT=5433, or 5432 for local Postgres.
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5433/verizon_auction_test \
   cargo test --manifest-path backend/Cargo.toml -- --ignored
 ```
 
@@ -206,7 +208,8 @@ pnpm --dir frontend build       # Next.js 16 Turbopack production build
 
 | Symptom | Root Cause & Fix |
 | --- | --- |
-| `Connection refused (os error 61)` or `PoolTimedOut` on backend startup | PostgreSQL container is stopped. Run `docker compose up -d postgres` and verify port `5432`. |
+| `Connection refused (os error 61)` or `PoolTimedOut` on backend startup | PostgreSQL container is stopped or listening on a different host port. Run `docker compose up -d postgres` and confirm `DATABASE_URL` matches `POSTGRES_PORT` (`5433` by default in `docker-compose.yml`). |
+| `ports are not available: bind: address already in use` on port `5432` | A local PostgreSQL service is already bound to `5432`. Keep `POSTGRES_PORT=5433` (the Compose default) in `.env` or stop the conflicting local service. |
 | Logged out immediately after browser refresh | Frontend is calling `http://127.0.0.1:8080` cross-origin instead of `/api/v1` same-origin proxy, or `SESSION_COOKIE_SECURE=true` is set over plain HTTP. Set `NEXT_PUBLIC_API_BASE_URL=/api/v1` and `SESSION_COOKIE_SECURE=false` for local HTTP dev. |
 | `column "username" does not exist` when running `bootstrap-admin` | Pending migrations have not been applied yet. Run `sqlx migrate run` or prefix with `DB_RUN_MIGRATIONS=true`. |
 | `This verification link or token is invalid or has expired` | Pasted the 64-character SHA-256 `token_hash` from the DB instead of the raw 43-character token from the Resend email or backend dev log, or the link was already consumed. |

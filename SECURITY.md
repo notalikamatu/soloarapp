@@ -19,7 +19,8 @@
 
 ### Authorization & Private Bid Isolation
 - **Server-Side RBAC:** Enforced via typed Axum extractors (`AuthenticatedUser`, `AdminUser`, `CustomerUser`) on every protected route. Client-side `RoleGuard` is a UX layer only.
-- **Customer Isolation:** Customers can query and modify only their own drafts, submitted bids, revision history, and auction results. Competing customer offers, tie overrides, and admin invisible deductions are strictly inaccessible to customer roles.
+- **Customer Isolation:** Customers can query and modify only their own drafts, submitted bids, revision history, Award Invoices, in-app notifications (`/api/v1/notifications/*`), and auction results. Competing customer offers, tie overrides, and admin invisible deductions are strictly inaccessible to customer roles.
+- **Batch Bid Locking & Notification Filtering:** Closing a batch (or creating a newer batch) immediately locks active `bid_items` server-side so closed batches cannot accept late edits unless explicitly reopened by an administrator. Batch notification broadcasts target only active, authorized online customers—excluding offline bidder profiles (`bidder_profiles.is_offline = TRUE`) and `.invalid` placeholder email addresses.
 - **Account Safety Invariants:** Administrators cannot self-suspend or suspend/demote the last remaining active administrator account. Suspending an account immediately revokes all active sessions.
 
 ### Rate Limiting & Edge Hardening
@@ -35,7 +36,7 @@
 
 ### Immutable Audit Trail
 - **Database-Level Immutability:** `audit_logs` is protected by a PostgreSQL `BEFORE UPDATE OR DELETE` trigger (`prevent_audit_log_mutation`) that rejects modifications even from application credentials.
-- **Coverage:** Logs authentication events, rate-limit/CSRF/403 security denials, user status changes, auction lifecycle transitions, workbook uploads/confirmations, itemized bid revisions, invisible deduction changes, export generations (including audit self-exports), and winner matching.
+- **Coverage:** Logs authentication events, rate-limit/CSRF/403 security denials, user status changes, auction and batch lifecycle transitions (publish, close, reopen, auto-close), workbook uploads/confirmations, itemized bid revisions, offline bid uploads, invisible deduction changes, export generations (including audit self-exports), and winner matching.
 
 ---
 

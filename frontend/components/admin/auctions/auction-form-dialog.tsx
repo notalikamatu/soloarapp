@@ -102,6 +102,8 @@ function AuctionFormInner({
   const [closesTime, setClosesTime] = React.useState(initialCloses.time);
 
   const [initialBatchName, setInitialBatchName] = React.useState("");
+  const [initialBatchReferenceCode, setInitialBatchReferenceCode] =
+    React.useState("");
   const [initialBatchDate, setInitialBatchDate] = React.useState<
     Date | undefined
   >(undefined);
@@ -145,6 +147,10 @@ function AuctionFormInner({
     optionalBatchNameSchema,
     initialBatchName,
   );
+  const batchRefCheck = validateWithSchema(
+    auctionReferenceCodeSchema,
+    initialBatchReferenceCode,
+  );
 
   const opensIso = combineDateAndTimeToIso(opensDate, opensTime);
   const closesIso = combineDateAndTimeToIso(closesDate, closesTime);
@@ -166,6 +172,11 @@ function AuctionFormInner({
     (touched.initial_batch_name && !batchCheck.valid
       ? batchCheck.error
       : undefined);
+  const batchRefError =
+    serverFieldErrors.initial_batch_reference_code ??
+    (touched.initial_batch_reference_code && !batchRefCheck.valid
+      ? batchRefCheck.error
+      : undefined);
   const closesError =
     serverFieldErrors.closes_at ??
     (windowInvalid
@@ -179,6 +190,7 @@ function AuctionFormInner({
       reference_code: true,
       description: true,
       initial_batch_name: true,
+      initial_batch_reference_code: true,
     });
     setServerFieldErrors({});
     setSubmitError(null);
@@ -187,7 +199,7 @@ function AuctionFormInner({
       !titleCheck.valid ||
       !refCheck.valid ||
       !descCheck.valid ||
-      (!isEdit && !batchCheck.valid) ||
+      (!isEdit && (!batchCheck.valid || !batchRefCheck.valid)) ||
       windowInvalid
     ) {
       return;
@@ -229,6 +241,10 @@ function AuctionFormInner({
               ? selectedCustomerIds
               : undefined,
           initial_batch_name: batchCheck.value || undefined,
+          initial_batch_reference_code:
+            batchCheck.value && batchRefCheck.value
+              ? batchRefCheck.value
+              : undefined,
           initial_batch_date: batchCheck.value
             ? formatDateToYmd(initialBatchDate)
             : undefined,
@@ -506,7 +522,7 @@ function AuctionFormInner({
             imports can be attached immediately.
           </p>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <FormField
               label="First Batch Name"
               id="auction-initial-batch-name"
@@ -524,6 +540,47 @@ function AuctionFormInner({
                   setTouched((prev) => ({
                     ...prev,
                     initial_batch_name: true,
+                  }))
+                }
+              />
+            </FormField>
+
+            <FormField
+              label="Batch Reference Code"
+              id="auction-initial-batch-ref"
+              error={batchRefError}
+              hint="Used to name files in this batch."
+            >
+              <Input
+                id="auction-initial-batch-ref"
+                value={initialBatchReferenceCode}
+                sanitizer="referenceCode"
+                maxLength={64}
+                placeholder="VZ-1230-B1"
+                className="font-mono uppercase"
+                disabled={!initialBatchName.trim()}
+                validationState={
+                  batchRefError
+                    ? "invalid"
+                    : touched.initial_batch_reference_code &&
+                        initialBatchReferenceCode.length > 0 &&
+                        batchRefCheck.valid
+                      ? "valid"
+                      : "idle"
+                }
+                onValueChange={(next) => {
+                  setInitialBatchReferenceCode(next);
+                  if (serverFieldErrors.initial_batch_reference_code) {
+                    setServerFieldErrors((prev) => ({
+                      ...prev,
+                      initial_batch_reference_code: "",
+                    }));
+                  }
+                }}
+                onBlur={() =>
+                  setTouched((prev) => ({
+                    ...prev,
+                    initial_batch_reference_code: true,
                   }))
                 }
               />

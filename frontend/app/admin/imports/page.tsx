@@ -130,6 +130,7 @@ function AdminImportsContent() {
   // Quick add batch modal inside Upload panel
   const [quickBatchOpen, setQuickBatchOpen] = React.useState(false);
   const [quickBatchName, setQuickBatchName] = React.useState("");
+  const [quickBatchRefCode, setQuickBatchRefCode] = React.useState("");
   const [isCreatingBatch, setIsCreatingBatch] = React.useState(false);
 
   // Imports list state
@@ -276,10 +277,12 @@ function AdminImportsContent() {
     try {
       const res = await auctionsApi.createBatch(selectedAuctionId, {
         batch_name: quickBatchName.trim(),
+        reference_code: quickBatchRefCode.trim() || undefined,
       });
       setBatches([res.data]);
       setSelectedBatchId(res.data.id);
       setQuickBatchName("");
+      setQuickBatchRefCode("");
       setQuickBatchOpen(false);
       setReloadTick((t) => t + 1);
       toast({
@@ -1071,7 +1074,7 @@ function AdminImportsContent() {
                   options={batches.map((b) => ({
                     value: b.id,
                     label: b.batch_name,
-                    description: `${b.status} · ${b.item_count} existing items`,
+                    description: `${b.status}${b.reference_code ? ` · ${b.reference_code}` : ""} · ${b.item_count} existing items`,
                   }))}
                   onValueChange={setSelectedBatchId}
                 />
@@ -1590,6 +1593,22 @@ function AdminImportsContent() {
               maxLength={120}
               placeholder="Day 1 Verizon Intake"
               onValueChange={setQuickBatchName}
+            />
+          </FormField>
+          <FormField
+            id="quick-batch-ref"
+            label="Reference Code"
+            optional
+            hint="Used when naming bid sheets, exports, winner files, and award invoices in this batch."
+          >
+            <Input
+              id="quick-batch-ref"
+              value={quickBatchRefCode}
+              sanitizer="referenceCode"
+              maxLength={64}
+              placeholder="VZ-1230-B1"
+              className="font-mono uppercase"
+              onValueChange={setQuickBatchRefCode}
             />
           </FormField>
         </form>

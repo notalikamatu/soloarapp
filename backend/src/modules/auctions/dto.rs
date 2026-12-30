@@ -79,6 +79,7 @@ pub struct AuctionBatchResponse {
     pub id: Uuid,
     pub auction_id: Uuid,
     pub batch_name: String,
+    pub reference_code: Option<String>,
     pub batch_date: Option<NaiveDate>,
     pub status: BatchStatus,
     pub published_at: Option<DateTime<Utc>>,
@@ -169,6 +170,8 @@ pub struct CreateAuctionRequest {
     #[serde(default)]
     pub initial_batch_name: Option<String>,
     #[serde(default)]
+    pub initial_batch_reference_code: Option<String>,
+    #[serde(default)]
     pub initial_batch_date: Option<NaiveDate>,
 }
 
@@ -217,6 +220,8 @@ pub struct AuctionLifecycleOutcomeResponse {
 pub struct CreateBatchRequest {
     pub batch_name: String,
     #[serde(default)]
+    pub reference_code: Option<String>,
+    #[serde(default)]
     pub batch_date: Option<NaiveDate>,
 }
 
@@ -224,6 +229,8 @@ pub struct CreateBatchRequest {
 pub struct UpdateBatchRequest {
     #[serde(default)]
     pub batch_name: Option<String>,
+    #[serde(default)]
+    pub reference_code: Option<String>,
     #[serde(default)]
     pub batch_date: Option<NaiveDate>,
     #[serde(default)]

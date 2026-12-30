@@ -187,6 +187,7 @@ fn offer_price_validation_and_filename_helpers_work_cleanly() {
             "{original_name}_highest",
             "122126-4I",
             "VZ-1221",
+            Some("B2026-01"),
             None,
             ExportFileFormat::Xlsx
         ),
@@ -199,9 +200,22 @@ fn offer_price_validation_and_filename_helpers_work_cleanly() {
             "122126-4I",
             "VZ-1221",
             None,
+            None,
             ExportFileFormat::Csv
         ),
         "122126-4I_highest_bids.csv"
+    );
+    assert_eq!(
+        resolve_export_filename(
+            None,
+            "{batch_code}_highest_bids",
+            "122126-4I",
+            "VZ-1221",
+            Some("B2026-01"),
+            None,
+            ExportFileFormat::Xlsx
+        ),
+        "B2026-01_highest_bids.xlsx"
     );
 }
 

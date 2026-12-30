@@ -37,6 +37,7 @@ export interface CreateAuctionPayload {
   closes_at?: string;
   customer_ids?: string[];
   initial_batch_name?: string;
+  initial_batch_reference_code?: string;
   initial_batch_date?: string;
 }
 
@@ -59,11 +60,13 @@ export interface PublishAuctionPayload {
 
 export interface CreateBatchPayload {
   batch_name: string;
+  reference_code?: string;
   batch_date?: string;
 }
 
 export interface UpdateBatchPayload {
   batch_name?: string;
+  reference_code?: string;
   batch_date?: string;
   clear_batch_date?: boolean;
   status?: BatchStatus;
