@@ -17,6 +17,7 @@ import {
   Rocket,
   Save,
   Trash2,
+  Unlock,
   Users,
   X,
 } from "lucide-react";
@@ -442,8 +443,8 @@ export function AuctionDetailSheet({
       setBatchTouched(false);
       toast({
         variant: "success",
-        title: "Daily batch added",
-        description: `Batch "${check.value}" created in draft status.`,
+        title: "New batch added",
+        description: `Batch "${check.value}" created. Any previous open batch was automatically closed and its bids locked.`,
       });
       triggerReload();
     } catch (err) {
@@ -529,8 +530,8 @@ export function AuctionDetailSheet({
       await auctionsApi.publishBatch(currentDetail.id, batch.id);
       toast({
         variant: "success",
-        title: "Batch published",
-        description: `"${batch.batch_name}" and its draft items are now live.`,
+        title: "Batch opened for bidding",
+        description: `"${batch.batch_name}" is now live and authorized customers have been notified.`,
       });
       triggerReload();
     } catch (err) {
@@ -549,7 +550,26 @@ export function AuctionDetailSheet({
       toast({
         variant: "info",
         title: "Batch closed",
-        description: `"${batch.batch_name}" and its live items have been closed.`,
+        description: `"${batch.batch_name}" has been closed, bids are locked, and customers have been notified.`,
+      });
+      triggerReload();
+    } catch (err) {
+      setBatchError(err);
+    } finally {
+      setBusyBatchId(null);
+    }
+  }
+
+  async function handleReopenBatch(batch: AuctionBatchRecord) {
+    if (!currentDetail) return;
+    setBusyBatchId(batch.id);
+    setBatchError(null);
+    try {
+      await auctionsApi.reopenBatch(currentDetail.id, batch.id);
+      toast({
+        variant: "success",
+        title: "Batch reopened for bidding",
+        description: `"${batch.batch_name}" is live again, bids are unlocked, and authorized customers have been notified.`,
       });
       triggerReload();
     } catch (err) {
@@ -1060,9 +1080,16 @@ export function AuctionDetailSheet({
                       className="space-y-3 bg-muted p-4"
                       noValidate
                     >
-                      <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        <Layers className="h-3.5 w-3.5" />
-                        <span>Add Daily / Supplemental Batch</span>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          <Layers className="h-3.5 w-3.5" />
+                          <span>Add Daily / Supplemental Batch</span>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Creating a new batch automatically closes any previous
+                          open batch so customers can only bid on the newest
+                          batch.
+                        </p>
                       </div>
 
                       <div className="grid gap-3 sm:grid-cols-[1fr_180px]">
@@ -1301,6 +1328,22 @@ export function AuctionDetailSheet({
                                       onClick={() => handleCloseBatch(batch)}
                                     >
                                       Close Batch
+                                    </Button>
+                                  ) : null}
+
+                                  {batch.status === "closed" &&
+                                  currentDetail.status === "published" ? (
+                                    <Button
+                                      type="button"
+                                      variant="secondary"
+                                      size="sm"
+                                      isLoading={isBusy}
+                                      leftIcon={
+                                        <Unlock className="h-3.5 w-3.5" />
+                                      }
+                                      onClick={() => handleReopenBatch(batch)}
+                                    >
+                                      Reopen Batch
                                     </Button>
                                   ) : null}
 

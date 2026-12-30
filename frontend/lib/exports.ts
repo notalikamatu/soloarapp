@@ -16,6 +16,7 @@ import type {
 
 export interface ListExportsQuery extends PaginationQuery {
   auction_id?: string;
+  auction_batch_id?: string;
   export_type?: ExportType | "";
   format?: ExportFileFormat | "";
 }
@@ -27,6 +28,7 @@ export interface ListSnapshotsQuery extends PaginationQuery {
 
 export interface CreateExportPayload {
   auction_id: string;
+  auction_batch_id?: string | null;
   import_id?: string | null;
   customer_id?: string | null;
   export_type: ExportType;
@@ -52,6 +54,7 @@ export const exportsApi = {
   listAvailableColumns: (
     params: {
       auction_id: string;
+      auction_batch_id?: string;
       import_id?: string;
       export_type?: ExportType;
     },
@@ -60,6 +63,7 @@ export const exportsApi = {
     api.get<ApiResponse<AvailableExportColumns>>("/exports/columns", {
       query: {
         auction_id: params.auction_id,
+        auction_batch_id: params.auction_batch_id || undefined,
         import_id: params.import_id || undefined,
         export_type: params.export_type || undefined,
       },
@@ -76,6 +80,7 @@ export const exportsApi = {
         page: query.page,
         per_page: query.per_page ?? 25,
         auction_id: query.auction_id || undefined,
+        auction_batch_id: query.auction_batch_id || undefined,
         export_type: query.export_type || undefined,
         format: query.format || undefined,
       },

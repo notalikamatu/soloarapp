@@ -170,6 +170,7 @@ pub struct LotFacts {
     pub description: String,
     pub disposition: String,
     pub quantity: i32,
+    pub code: String,
 }
 
 impl LotFacts {
@@ -201,8 +202,33 @@ impl LotFacts {
             description: pick("description", description),
             disposition: pick("disposition", grade),
             quantity,
+            code: pick("code", Some("N/A")),
         }
     }
+}
+
+/// Returns true when a raw sheet column header maps to one of the 9 canonical platform columns.
+pub fn is_canonical_wess_header(header: &str, offer_column: &str) -> bool {
+    if header.eq_ignore_ascii_case(offer_column) {
+        return true;
+    }
+    matches!(
+        normalize_header_key(header).as_str(),
+        "listing_id"
+            | "listingid"
+            | "oem"
+            | "sku"
+            | "description"
+            | "disposition"
+            | "quantity"
+            | "qty"
+            | "unit_offer_price"
+            | "offer_price"
+            | "code"
+            | "sales_customer"
+            | "username"
+            | "winning_username"
+    )
 }
 
 /// Verizon's `Prop65 Warning` column is never part of a bid sheet.
@@ -269,6 +295,14 @@ pub struct WessLine {
 }
 
 pub fn wess_table(lines: &[WessLine], excluded_columns: &[String]) -> Table {
+    wess_table_named("Highest Bids", lines, excluded_columns)
+}
+
+pub fn wess_table_named(
+    sheet_name: &str,
+    lines: &[WessLine],
+    excluded_columns: &[String],
+) -> Table {
     let all: Vec<String> = WESS_COLUMNS.iter().map(|c| c.to_string()).collect();
     let headers = filter_excluded_columns(&all, excluded_columns);
     let rows = lines
@@ -284,14 +318,18 @@ pub fn wess_table(lines: &[WessLine], excluded_columns: &[String]) -> Table {
                     "Disposition" => Cell::Text(line.lot.disposition.clone()),
                     "Quantity" => Cell::Number(f64::from(line.lot.quantity)),
                     "Unit_Offer_Price" => line.unit_price.map_or(Cell::Blank, Cell::Money),
-                    "Code" => Cell::Text("N/A".to_string()),
+                    "Code" => Cell::Text(if line.lot.code.is_empty() {
+                        "N/A".to_string()
+                    } else {
+                        line.lot.code.clone()
+                    }),
                     _ => Cell::Text(line.sales_customer.clone()),
                 })
                 .collect()
         })
         .collect();
     Table {
-        sheet_name: "Highest Bids".to_string(),
+        sheet_name: sheet_name.to_string(),
         headers,
         rows,
         style: TableStyle::Wess,

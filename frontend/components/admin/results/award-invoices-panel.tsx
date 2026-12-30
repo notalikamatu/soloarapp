@@ -111,17 +111,20 @@ function SaleRow({ auctionId, sale, onSaved }: SaleRowProps) {
 
 export interface AwardInvoicesPanelProps {
   auctionId: string;
+  auctionBatchId?: string;
   reloadTick: number;
 }
 
 /** Sale details and the Award Invoice each winner receives. */
 export function AwardInvoicesPanel({
   auctionId,
+  auctionBatchId,
   reloadTick,
 }: AwardInvoicesPanelProps) {
   const { toast } = useToast();
+  const scopeKey = `${auctionId}:${auctionBatchId ?? ""}`;
   const [data, setData] = React.useState<{
-    auctionId: string;
+    scopeKey: string;
     sales: SaleDetails[];
     invoices: AwardInvoice[];
   } | null>(null);
@@ -131,15 +134,23 @@ export function AwardInvoicesPanel({
   React.useEffect(() => {
     const controller = new AbortController();
     Promise.all([
-      biddersApi.listSales(auctionId, controller.signal),
-      resultsApi.listInvoices(auctionId, controller.signal),
+      biddersApi.listSales(
+        auctionId,
+        auctionBatchId || undefined,
+        controller.signal,
+      ),
+      resultsApi.listInvoices(
+        auctionId,
+        auctionBatchId || undefined,
+        controller.signal,
+      ),
     ])
       .then(([sales, invoices]) =>
-        setData({ auctionId, sales: sales.data, invoices: invoices.data }),
+        setData({ scopeKey, sales: sales.data, invoices: invoices.data }),
       )
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setData({ auctionId, sales: [], invoices: [] });
+        setData({ scopeKey, sales: [], invoices: [] });
         toast({
           variant: "destructive",
           title: "Could not load invoices",
@@ -147,9 +158,9 @@ export function AwardInvoicesPanel({
         });
       });
     return () => controller.abort();
-  }, [auctionId, reloadTick, localTick, toast]);
+  }, [auctionId, auctionBatchId, scopeKey, reloadTick, localTick, toast]);
 
-  const current = data?.auctionId === auctionId ? data : null;
+  const current = data?.scopeKey === scopeKey ? data : null;
   const invoices = current?.invoices ?? [];
 
   async function download(list: AwardInvoice[]) {

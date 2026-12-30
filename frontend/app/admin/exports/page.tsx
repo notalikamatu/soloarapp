@@ -38,6 +38,7 @@ import { exportsApi } from "@/lib/exports";
 import type { PaginationMeta } from "@/types/api";
 import type {
   AdminAuctionBidOverview,
+  AuctionBatchRecord,
   AuctionRecord,
   AvailableExportColumns,
   ExportFileFormat,
@@ -93,6 +94,7 @@ function AdminExportsStudio() {
   const { toast } = useToast();
 
   const initialAuctionId = searchParams.get("auction_id") ?? "";
+  const initialBatchId = searchParams.get("batch_id") ?? "";
   const initialImportId = searchParams.get("import_id") ?? "";
 
   const [activeTab, setActiveTab] = React.useState<ExportStudioTab>("builder");
@@ -101,9 +103,22 @@ function AdminExportsStudio() {
   const [auctions, setAuctions] = React.useState<AuctionRecord[]>([]);
   const [selectedAuctionId, setSelectedAuctionId] =
     React.useState(initialAuctionId);
+  const [batches, setBatches] = React.useState<AuctionBatchRecord[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = React.useState(initialBatchId);
+  const [batchesResolvedAuctionId, setBatchesResolvedAuctionId] =
+    React.useState("");
   const [overview, setOverview] =
     React.useState<AdminAuctionBidOverview | null>(null);
   const [isLoadingInitial, setIsLoadingInitial] = React.useState(true);
+
+  const batchesReady =
+    Boolean(selectedAuctionId) &&
+    batchesResolvedAuctionId === selectedAuctionId;
+  const isLoadingBatches = Boolean(selectedAuctionId) && !batchesReady;
+  const selectedBatch = React.useMemo(
+    () => batches.find((b) => b.id === selectedBatchId) ?? null,
+    [batches, selectedBatchId],
+  );
 
   // Saved Default Download Settings
   const [savedSettings, setSavedSettings] =
@@ -147,9 +162,17 @@ function AdminExportsStudio() {
     PaginationMeta | undefined
   >(undefined);
   const [historyPage, setHistoryPage] = React.useState(1);
-  const [isLoadingHistory, setIsLoadingHistory] = React.useState(true);
   const [historyError, setHistoryError] = React.useState<unknown>(null);
   const [historyTick, setHistoryTick] = React.useState(0);
+  const [historyResolvedKey, setHistoryResolvedKey] = React.useState("");
+
+  const historyRequestKey =
+    batchesReady && selectedAuctionId && selectedBatchId
+      ? `${selectedAuctionId}:${selectedBatchId}:${historyPage}:${historyTick}`
+      : "";
+  const isLoadingHistory =
+    isLoadingBatches ||
+    (Boolean(historyRequestKey) && historyResolvedKey !== historyRequestKey);
 
   // Winner snapshot viewer drawer
   const [snapshotExport, setSnapshotExport] =
@@ -211,25 +234,70 @@ function AdminExportsStudio() {
     return () => controller.abort();
   }, []);
 
-  // Load sheets + customer list for selected auction
+  // Load batches for selected auction
   React.useEffect(() => {
     if (!selectedAuctionId) return;
     const controller = new AbortController();
-    biddingApi
-      .getAdminBidOverview(selectedAuctionId, controller.signal)
-      .then((res) => setOverview(res.data))
-      .catch(() => {});
+    const auctionId = selectedAuctionId;
+    auctionsApi
+      .listBatches(auctionId, controller.signal)
+      .then((res) => {
+        setBatches(res.data);
+        setSelectedBatchId((prev) => {
+          if (prev && res.data.some((b) => b.id === prev)) return prev;
+          return (
+            res.data.find((b) => b.status === "published")?.id ??
+            res.data.find((b) => b.status === "closed")?.id ??
+            res.data[0]?.id ??
+            ""
+          );
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBatches([]);
+          setSelectedBatchId("");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBatchesResolvedAuctionId(auctionId);
+        }
+      });
     return () => controller.abort();
-  }, [selectedAuctionId]);
+  }, [selectedAuctionId, historyTick]);
+
+  // Load sheets + customer list strictly for selected auction + batch
+  React.useEffect(() => {
+    if (!selectedAuctionId || !batchesReady || !selectedBatchId) return;
+    const controller = new AbortController();
+    biddingApi
+      .getAdminBidOverview(
+        selectedAuctionId,
+        selectedBatchId,
+        controller.signal,
+      )
+      .then((res) => {
+        setOverview(res.data);
+        setSelectedImportId((prev) =>
+          prev && res.data.sheets.some((s) => s.import_id === prev) ? prev : "",
+        );
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setOverview(null);
+      });
+    return () => controller.abort();
+  }, [selectedAuctionId, selectedBatchId, batchesReady]);
 
   // Load available columns whenever scope changes
   React.useEffect(() => {
-    if (!selectedAuctionId) return;
+    if (!selectedAuctionId || !batchesReady || !selectedBatchId) return;
     const controller = new AbortController();
     exportsApi
       .listAvailableColumns(
         {
           auction_id: selectedAuctionId,
+          auction_batch_id: selectedBatchId,
           import_id: selectedImportId || undefined,
           export_type: exportType,
         },
@@ -238,17 +306,26 @@ function AdminExportsStudio() {
       .then((res) => setAvailableColumns(res.data))
       .catch(() => {});
     return () => controller.abort();
-  }, [selectedAuctionId, selectedImportId, exportType]);
+  }, [
+    selectedAuctionId,
+    selectedBatchId,
+    batchesReady,
+    selectedImportId,
+    exportType,
+  ]);
 
-  // Load export history
+  // Load export history scoped to selected auction + batch
   React.useEffect(() => {
+    if (!selectedAuctionId || !selectedBatchId || !historyRequestKey) return;
     const controller = new AbortController();
+    const requestKey = historyRequestKey;
     exportsApi
       .list(
         {
           page: historyPage,
           per_page: 25,
-          auction_id: selectedAuctionId || undefined,
+          auction_id: selectedAuctionId,
+          auction_batch_id: selectedBatchId,
         },
         controller.signal,
       )
@@ -259,13 +336,14 @@ function AdminExportsStudio() {
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        setExportsList([]);
         setHistoryError(err);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoadingHistory(false);
+        if (!controller.signal.aborted) setHistoryResolvedKey(requestKey);
       });
     return () => controller.abort();
-  }, [selectedAuctionId, historyPage, historyTick]);
+  }, [selectedAuctionId, selectedBatchId, historyPage, historyRequestKey]);
 
   // Load snapshots for inspected export
   React.useEffect(() => {
@@ -320,7 +398,7 @@ function AdminExportsStudio() {
       variant: "info",
       title: "Applied Verizon Submission Preset",
       description:
-        "Excluded Username & internal summary columns. Exact columns A–G kept; winner snapshot still retained internally.",
+        "Excluded Code, Sales Customer, and internal summary columns. Exact columns A–G kept; winner snapshot still retained internally.",
     });
   }
 
@@ -330,7 +408,7 @@ function AdminExportsStudio() {
       variant: "info",
       title: "Applied Internal Winner Record Preset",
       description:
-        "All original Verizon columns plus Username, Extended Total, Bid Count, and Runner-Up Price are included.",
+        "All 9 canonical columns (Listing Id through Sales Customer) plus internal summary columns are included.",
     });
   }
 
@@ -353,6 +431,7 @@ function AdminExportsStudio() {
     try {
       const res = await exportsApi.create({
         auction_id: selectedAuctionId,
+        auction_batch_id: selectedBatchId || null,
         import_id: selectedImportId || null,
         customer_id:
           exportType === "individual_customer"
@@ -501,6 +580,72 @@ function AdminExportsStudio() {
         ]}
       />
 
+      {activeTab !== "defaults" ? (
+        <div className="grid grid-cols-1 gap-4 bg-muted p-4 sm:p-5 md:grid-cols-2">
+          <FormField id="export-auction" label="Auction Event" required>
+            <Select
+              id="export-auction"
+              value={selectedAuctionId}
+              placeholder="Select auction…"
+              options={auctions.map((a) => ({
+                value: a.id,
+                label: a.title,
+                description: `${a.status.toUpperCase()}${a.reference_code ? ` · ${a.reference_code}` : ""}`,
+              }))}
+              onValueChange={(next) => {
+                if (next === selectedAuctionId) return;
+                setBatches([]);
+                setSelectedBatchId("");
+                setOverview(null);
+                setAvailableColumns(null);
+                setExportsList([]);
+                setHistoryPagination(undefined);
+                setSelectedAuctionId(next);
+                setSelectedImportId("");
+                setSelectedCustomerId("");
+                setHistoryPage(1);
+              }}
+            />
+          </FormField>
+
+          <FormField
+            id="export-batch"
+            label="Target Batch"
+            required
+            hint="Exports, sheets, and winner snapshots run strictly for this batch."
+          >
+            <Select
+              id="export-batch"
+              value={selectedBatchId}
+              disabled={!selectedAuctionId || isLoadingBatches || batches.length === 0}
+              placeholder={
+                isLoadingBatches
+                  ? "Loading batches…"
+                  : batches.length === 0
+                    ? "No batches in this auction"
+                    : "Select batch…"
+              }
+              options={batches.map((b) => ({
+                value: b.id,
+                label: b.batch_name,
+                description: `${b.status.toUpperCase()} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+              }))}
+              onValueChange={(next) => {
+                if (next === selectedBatchId) return;
+                setOverview(null);
+                setAvailableColumns(null);
+                setExportsList([]);
+                setHistoryPagination(undefined);
+                setSelectedBatchId(next);
+                setSelectedImportId("");
+                setSelectedCustomerId("");
+                setHistoryPage(1);
+              }}
+            />
+          </FormField>
+        </div>
+      ) : null}
+
       {/* TAB 1: CUSTOM EXPORT BUILDER */}
       {activeTab === "builder" ? (
         <form onSubmit={handleGenerateExport} className="space-y-6">
@@ -509,32 +654,19 @@ function AdminExportsStudio() {
           <div className="grid gap-6 lg:grid-cols-[1.35fr_1fr]">
             {/* Left Column: Scope, Format, Custom Filename */}
             <div className="space-y-5 bg-muted p-5">
-              <div className="flex items-center gap-2">
-                <FileSpreadsheet className="h-4 w-4 text-primary" />
-                <h2 className="text-sm font-semibold text-foreground">
-                  1. Dataset, Format &amp; File Name
-                </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FileSpreadsheet className="h-4 w-4 text-primary" />
+                  <h2 className="text-sm font-semibold text-foreground">
+                    1. Dataset, Format &amp; File Name
+                  </h2>
+                </div>
+                {selectedBatch ? (
+                  <Badge variant="secondary">Batch: {selectedBatch.batch_name}</Badge>
+                ) : null}
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
-                <FormField id="export-auction" label="Auction Event" required>
-                  <Select
-                    id="export-auction"
-                    value={selectedAuctionId}
-                    placeholder="Select auction…"
-                    options={auctions.map((a) => ({
-                      value: a.id,
-                      label: a.title,
-                      description: `${a.status.toUpperCase()}${a.reference_code ? ` · ${a.reference_code}` : ""}`,
-                    }))}
-                    onValueChange={(next) => {
-                      setSelectedAuctionId(next);
-                      setSelectedImportId("");
-                      setSelectedCustomerId("");
-                    }}
-                  />
-                </FormField>
-
                 <FormField id="export-type" label="Export Dataset" required>
                   <Select
                     id="export-type"
@@ -562,7 +694,7 @@ function AdminExportsStudio() {
                         value: "individual_customer",
                         label: "Individual Customer Bid File",
                         description:
-                          "Single customer's sheet with Username column",
+                          "Single customer's sheet with Code and Sales Customer columns",
                       },
                       {
                         value: "all_bids_detail",
@@ -596,7 +728,7 @@ function AdminExportsStudio() {
                         ? [
                             {
                               value: "",
-                              label: "All Verizon Sheets in Auction",
+                              label: "All Verizon Sheets in Batch",
                               description:
                                 "Multi-sheet Excel tabs or combined CSV",
                             },
@@ -741,9 +873,10 @@ function AdminExportsStudio() {
                     <span>Permanent Highest-Bid Winner Snapshot Guaranteed</span>
                   </AlertTitle>
                   <AlertDescription>
-                    Even when you exclude <code className="font-mono">Username</code>{" "}
-                    from the Verizon submission file, this export permanently
-                    snapshots every <code className="font-mono">Listing Id → Winning Username</code>{" "}
+                    Even when you exclude <code className="font-mono">Code</code>{" "}
+                    or <code className="font-mono">Sales Customer</code> from the
+                    exported file, this export permanently snapshots every{" "}
+                    <code className="font-mono">Listing Id → Sales Customer</code>{" "}
                     record in PostgreSQL for instant Verizon Won-Bids matching.
                   </AlertDescription>
                 </Alert>
@@ -774,7 +907,7 @@ function AdminExportsStudio() {
                   size="sm"
                   onClick={applyVerizonSubmissionPreset}
                 >
-                  Verizon Submission (Hide Username)
+                  Verizon Submission (Hide Code &amp; Sales Customer)
                 </Button>
                 <Button
                   type="button"
@@ -834,6 +967,7 @@ function AdminExportsStudio() {
                   loadingText="Generating & snapshotting…"
                   disabled={
                     !selectedAuctionId ||
+                    !selectedBatchId ||
                     (needsSheet && !selectedImportId) ||
                     (exportType === "individual_customer" &&
                       (!selectedImportId || !selectedCustomerId))
@@ -1044,14 +1178,14 @@ function AdminExportsStudio() {
             id="def-excluded"
             label="Default Excluded Columns (Comma-Separated)"
             optional
-            hint="Example for clean Verizon uploads: Username, Bid Count, Runner-Up Price, Extended Total, Tie Flag, Source File"
+            hint="Default excludes internal summary columns so the 9 standard columns (Listing Id, OEM, SKU, Description, Disposition, Quantity, Unit_Offer_Price, Code, Sales Customer) export cleanly."
           >
             <Input
               id="def-excluded"
               value={defaultExcludedInput}
               sanitizer="text"
               maxLength={400}
-              placeholder="Username, Bid Count, Runner-Up Price, Tie Flag"
+              placeholder="Customer Highest Bid, Invisible Deduction, Estimated Margin, Extended Total, Bid Count, Runner-Up Price, Tie Flag, Source File"
               onValueChange={setDefaultExcludedInput}
             />
           </FormField>
@@ -1109,7 +1243,8 @@ function AdminExportsStudio() {
             ? `Winner Snapshot · ${snapshotExport.filename}`
             : "Winner Snapshot"
         }
-        description="Permanent highest-bid record per Listing Id (always retains winning Username for Verizon Won-Bids reconciliation)."
+        description="Permanent highest-bid record per Listing Id (retains Sales Customer and invisible deduction for Verizon Won-Bids reconciliation)."
+        className="w-[96vw] max-w-4xl"
       >
         {snapshotExport ? (
           <div className="space-y-4">
@@ -1162,7 +1297,7 @@ function AdminExportsStudio() {
               sanitizer="search"
               clearable
               leftAddon={<Search className="h-3.5 w-3.5" />}
-              placeholder="Search Listing Id, winning username, file…"
+              placeholder="Search Listing Id, Sales Customer, file…"
               onValueChange={(val) => {
                 setSnapshotSearch(val);
                 setSnapshotPage(1);
@@ -1180,15 +1315,30 @@ function AdminExportsStudio() {
               }
             >
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
+                <table className="w-full min-w-[780px] text-left text-xs">
                   <thead>
-                    <tr className="bg-secondary text-[11px] uppercase tracking-wider text-muted-foreground">
-                      <th className="px-2.5 py-2.5">Listing Id</th>
-                      <th className="px-2.5 py-2.5">Winner</th>
-                      <th className="px-2.5 py-2.5 text-right">Cust. Bid</th>
-                      <th className="px-2.5 py-2.5 text-right">Deduct</th>
-                      <th className="px-2.5 py-2.5 text-right">Verizon</th>
-                      <th className="px-2.5 py-2.5 text-right">Qty</th>
+                    <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                      <th className="whitespace-nowrap px-2.5 py-2.5">
+                        Listing Id
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">OEM</th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">SKU</th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">
+                        Description
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">
+                        Disposition
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5 text-right">
+                        Quantity
+                      </th>
+                      <th className="whitespace-nowrap bg-primary-soft px-2.5 py-2.5 text-right text-primary">
+                        Unit_Offer_Price
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">Code</th>
+                      <th className="whitespace-nowrap px-2.5 py-2.5">
+                        Sales Customer
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1200,28 +1350,49 @@ function AdminExportsStudio() {
                         <td className="whitespace-nowrap px-2.5 py-2 font-mono font-semibold">
                           {snap.source_item_id}
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono font-semibold text-primary">
+                        <td className="whitespace-nowrap px-2.5 py-2">
+                          {snap.row_snapshot["OEM"] || "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
+                          {snap.row_snapshot["SKU"] || "—"}
+                        </td>
+                        <td
+                          className="max-w-[200px] truncate px-2.5 py-2"
+                          title={snap.row_snapshot["Description"] ?? ""}
+                        >
+                          {snap.row_snapshot["Description"] || "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2">
+                          {snap.row_snapshot["Disposition"] || "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums">
+                          {snap.quantity}
+                        </td>
+                        <td className="whitespace-nowrap bg-primary-soft px-2.5 py-2 text-right font-mono tabular-nums">
+                          <p className="font-semibold text-primary">
+                            {formatUsd(
+                              snap.adjusted_unit_price ??
+                                snap.winning_unit_price,
+                            )}
+                          </p>
+                          {Number.parseFloat(snap.deduction_amount) > 0 ? (
+                            <p className="text-[10px] text-muted-foreground">
+                              Bid {formatUsd(snap.winning_unit_price)} ·{" "}
+                              <span className="text-success">
+                                -{formatUsd(snap.deduction_amount)}
+                              </span>
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-muted-foreground">
+                          {snap.row_snapshot["Code"]?.trim() || "N/A"}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono font-semibold text-foreground">
                           {snap.winning_username ? (
-                            `@${snap.winning_username}`
+                            snap.winning_username
                           ) : (
                             <span className="text-muted-foreground">—</span>
                           )}
-                        </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums">
-                          {formatUsd(snap.winning_unit_price)}
-                        </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums text-success">
-                          {Number.parseFloat(snap.deduction_amount) > 0
-                            ? `-${formatUsd(snap.deduction_amount)}`
-                            : "—"}
-                        </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono font-semibold tabular-nums text-foreground">
-                          {formatUsd(
-                            snap.adjusted_unit_price ?? snap.winning_unit_price,
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums">
-                          {snap.quantity}
                         </td>
                       </tr>
                     ))}

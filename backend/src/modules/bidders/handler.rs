@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::extract::{Multipart, State};
 use uuid::Uuid;
 
-use crate::api::extractors::{ApiJson, ApiPath};
+use crate::api::extractors::{ApiJson, ApiPath, ApiQuery};
 use crate::api::response::ok;
 use crate::api::AppState;
 use crate::modules::auth::{ClientContext, RequireAdmin};
@@ -11,8 +11,8 @@ use crate::shared::{ApiResponse, AppError, AppResult, FieldError};
 
 use super::dto::{
     BidderResponse, CreateBidderRequest, EditBidderBidsRequest, EditBidderBidsResponse,
-    OfflineBidPreview, OfflineBidUploadResponse, SaleDetailsResponse, UpdateBidderRequest,
-    UpdateSaleDetailsRequest,
+    ListSalesQuery, OfflineBidPreview, OfflineBidUploadResponse, SaleDetailsResponse,
+    UpdateBidderRequest, UpdateSaleDetailsRequest,
 };
 use super::service::{self, OfflineBidder, OfflineUpload};
 
@@ -141,12 +141,14 @@ pub async fn preview_offline_bids(
     multipart: Multipart,
 ) -> AppResult<ApiResponse<OfflineBidPreview>> {
     let form = UploadForm::read(multipart).await?;
+    let auction_batch_id = form.uuid("auction_batch_id")?;
     let forced_import = form.uuid("import_id")?;
     Ok(ok(
         service::preview_offline_bids(
             &state,
             &admin,
             auction_id,
+            auction_batch_id,
             form.filename,
             form.bytes,
             forced_import,
@@ -179,6 +181,7 @@ pub async fn upload_offline_bids(
         },
         (None, None) => OfflineBidder::FromFilename,
     };
+    let auction_batch_id = form.uuid("auction_batch_id")?;
     let import_id = form.uuid("import_id")?;
     Ok(ok(
         service::upload_offline_bids(
@@ -187,6 +190,7 @@ pub async fn upload_offline_bids(
             &admin,
             auction_id,
             OfflineUpload {
+                auction_batch_id,
                 filename: form.filename,
                 bytes: form.bytes,
                 import_id,
@@ -249,20 +253,26 @@ pub async fn remove_bidder_sheet(
     ))
 }
 
-/// Sale code, lot number, and award date for every sheet in an auction.
+/// Sale code, lot number, and award date for every sheet in an auction (optionally filtered by batch).
 #[utoipa::path(
     get,
     path = "/api/v1/admin/auctions/{auction_id}/sales",
     tag = "bidders",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        ListSalesQuery
+    ),
     responses((status = 200, description = "Sales", body = [SaleDetailsResponse]))
 )]
 pub async fn list_sales(
     State(state): State<AppState>,
     RequireAdmin(admin): RequireAdmin,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListSalesQuery>,
 ) -> AppResult<ApiResponse<Vec<SaleDetailsResponse>>> {
-    Ok(ok(service::list_sales(&state, &admin, auction_id).await?))
+    Ok(ok(
+        service::list_sales(&state, &admin, auction_id, query.auction_batch_id).await?,
+    ))
 }
 
 /// Edit a sale's code, lot number, or award date.

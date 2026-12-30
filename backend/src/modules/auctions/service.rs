@@ -10,6 +10,9 @@ use crate::config::database;
 use crate::modules::audit::{actions, service as audit_service, AuditEvent};
 use crate::modules::auth::service::sanitize_text;
 use crate::modules::auth::{AuthenticatedUser, ClientContext, UserStatus};
+use crate::modules::notifications::{
+    service as notification_service, BatchNotificationEvent,
+};
 use crate::modules::users::dto::UserActivityResponse;
 use crate::shared::{AppError, AppResult, FieldError, PaginationMeta};
 
@@ -839,13 +842,31 @@ pub async fn publish_auction(
 
     repository::mark_auction_published(&mut tx, auction_id).await?;
 
-    let (affected_batches, affected_items) = if let Some(ref ids) = payload.batch_ids {
+    let (published_batches, affected_items) = if let Some(ref ids) = payload.batch_ids {
         repository::publish_batches_and_items(&mut tx, auction_id, Some(ids)).await?
     } else if payload.publish_all_batches.unwrap_or(true) {
         repository::publish_batches_and_items(&mut tx, auction_id, None).await?
     } else {
-        (0, 0)
+        (Vec::new(), 0)
     };
+    let affected_batches = published_batches.len() as u64;
+
+    let mut email_dispatches = Vec::new();
+    for (published_batch_id, published_batch_name) in &published_batches {
+        if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+            &mut tx,
+            auction_id,
+            &existing.title,
+            &existing.access_scope,
+            *published_batch_id,
+            published_batch_name,
+            BatchNotificationEvent::Opened,
+        )
+        .await?
+        {
+            email_dispatches.push(dispatch);
+        }
+    }
 
     audit_service::record_in_tx(
         &mut tx,
@@ -870,6 +891,7 @@ pub async fn publish_auction(
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
 
     Ok(AuctionLifecycleOutcomeResponse {
         auction: row_to_auction_response(updated)?,
@@ -908,9 +930,26 @@ pub async fn close_auction(
     }
 
     repository::mark_auction_closed(&mut tx, auction_id).await?;
-    let (affected_batches, affected_items) =
+    let (affected_batches, affected_items, previously_published) =
         repository::close_all_batches_and_items(&mut tx, auction_id).await?;
     let locked_bids = repository::lock_auction_bid_items(&mut tx, auction_id).await?;
+
+    let mut email_dispatches = Vec::new();
+    for (closed_batch_id, closed_batch_name) in &previously_published {
+        if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+            &mut tx,
+            auction_id,
+            &existing.title,
+            &existing.access_scope,
+            *closed_batch_id,
+            closed_batch_name,
+            BatchNotificationEvent::Closed,
+        )
+        .await?
+        {
+            email_dispatches.push(dispatch);
+        }
+    }
 
     audit_service::record_in_tx(
         &mut tx,
@@ -935,6 +974,7 @@ pub async fn close_auction(
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
 
     Ok(AuctionLifecycleOutcomeResponse {
         auction: row_to_auction_response(updated)?,
@@ -1084,6 +1124,50 @@ pub async fn create_batch(
     )
     .await?;
 
+    // Automatically close all previous open batches so only the newest batch can accept customer bids.
+    let (auto_closed_batches, auto_closed_items, auto_locked_bids) =
+        repository::close_previous_open_batches_in_tx(&mut tx, auction_id, batch_id).await?;
+
+    let mut email_dispatches = Vec::new();
+    for (closed_id, closed_name, previous_status) in &auto_closed_batches {
+        audit_service::record_in_tx(
+            &mut tx,
+            AuditEvent::new(actions::BATCH_CLOSED, "auction_batch")
+                .actor(Some(admin.user_id))
+                .entity_id(Some(*closed_id))
+                .request_context(
+                    ctx.ip_address.clone(),
+                    ctx.user_agent.clone(),
+                    Some(ctx.request_id.clone()),
+                )
+                .metadata(json!({
+                    "auction_id": auction_id,
+                    "batch_name": closed_name,
+                    "previous_status": previous_status,
+                    "reason": "auto_closed_by_new_batch",
+                    "superseded_by_batch_id": batch_id,
+                    "superseded_by_batch_name": batch_name,
+                })),
+        )
+        .await?;
+
+        if previous_status == BatchStatus::Published.as_str() {
+            if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+                &mut tx,
+                auction_id,
+                &auction.title,
+                &auction.access_scope,
+                *closed_id,
+                closed_name,
+                BatchNotificationEvent::Closed,
+            )
+            .await?
+            {
+                email_dispatches.push(dispatch);
+            }
+        }
+    }
+
     audit_service::record_in_tx(
         &mut tx,
         AuditEvent::new(actions::BATCH_CREATED, "auction_batch")
@@ -1098,6 +1182,12 @@ pub async fn create_batch(
                 "auction_id": auction_id,
                 "batch_name": batch_name,
                 "batch_date": payload.batch_date,
+                "auto_closed_batches": auto_closed_batches
+                    .iter()
+                    .map(|(id, name, prev)| json!({ "id": id, "batch_name": name, "previous_status": prev }))
+                    .collect::<Vec<_>>(),
+                "auto_closed_items": auto_closed_items,
+                "auto_locked_bids": auto_locked_bids,
             })),
     )
     .await?;
@@ -1107,6 +1197,7 @@ pub async fn create_batch(
         .ok_or_else(|| AppError::internal("failed to load created batch"))?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
     row_to_batch_response(row)
 }
 
@@ -1270,8 +1361,76 @@ pub async fn publish_batch(
         ));
     }
 
+    let newest_batch_id = repository::find_newest_batch_id_in_tx(&mut tx, auction_id).await?;
+    if newest_batch_id != Some(batch_id) {
+        return Err(AppError::validation_fields(
+            "Only the newest batch in an auction can be published",
+            vec![FieldError::with_code(
+                "batch_id",
+                "BATCH_NOT_NEWEST",
+                "Previous batches remain closed once a newer batch is created",
+            )],
+        ));
+    }
+
+    let (other_closed_batches, other_closed_items, other_locked_bids) =
+        repository::close_other_published_batches_in_tx(&mut tx, auction_id, batch_id).await?;
+
+    let mut email_dispatches = Vec::new();
+    for (closed_id, closed_name) in &other_closed_batches {
+        audit_service::record_in_tx(
+            &mut tx,
+            AuditEvent::new(actions::BATCH_CLOSED, "auction_batch")
+                .actor(Some(admin.user_id))
+                .entity_id(Some(*closed_id))
+                .request_context(
+                    ctx.ip_address.clone(),
+                    ctx.user_agent.clone(),
+                    Some(ctx.request_id.clone()),
+                )
+                .metadata(json!({
+                    "auction_id": auction_id,
+                    "batch_name": closed_name,
+                    "reason": "auto_closed_by_batch_publish",
+                    "superseded_by_batch_id": batch_id,
+                    "superseded_by_batch_name": existing.batch_name,
+                    "closed_items": other_closed_items,
+                    "locked_bids": other_locked_bids,
+                })),
+        )
+        .await?;
+
+        if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+            &mut tx,
+            auction_id,
+            &auction.title,
+            &auction.access_scope,
+            *closed_id,
+            closed_name,
+            BatchNotificationEvent::Closed,
+        )
+        .await?
+        {
+            email_dispatches.push(dispatch);
+        }
+    }
+
     let (_, published_items) =
         repository::publish_batches_and_items(&mut tx, auction_id, Some(&[batch_id])).await?;
+
+    if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+        &mut tx,
+        auction_id,
+        &auction.title,
+        &auction.access_scope,
+        batch_id,
+        &existing.batch_name,
+        BatchNotificationEvent::Opened,
+    )
+    .await?
+    {
+        email_dispatches.push(dispatch);
+    }
 
     audit_service::record_in_tx(
         &mut tx,
@@ -1285,7 +1444,12 @@ pub async fn publish_batch(
             )
             .metadata(json!({
                 "auction_id": auction_id,
+                "batch_name": existing.batch_name,
                 "published_items": published_items,
+                "auto_closed_batches": other_closed_batches
+                    .iter()
+                    .map(|(id, name)| json!({ "id": id, "batch_name": name }))
+                    .collect::<Vec<_>>(),
             })),
     )
     .await?;
@@ -1295,6 +1459,7 @@ pub async fn publish_batch(
         .ok_or_else(|| AppError::not_found("Auction batch was not found"))?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
     row_to_batch_response(updated)
 }
 
@@ -1308,7 +1473,7 @@ pub async fn close_batch(
 ) -> AppResult<AuctionBatchResponse> {
     let mut tx = database::begin_tx(&state.db).await?;
 
-    let _auction = repository::find_auction_by_id_for_update(&mut tx, auction_id)
+    let auction = repository::find_auction_by_id_for_update(&mut tx, auction_id)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
@@ -1327,7 +1492,23 @@ pub async fn close_batch(
         ));
     }
 
-    let closed_items = repository::close_single_batch_and_items(&mut tx, auction_id, batch_id).await?;
+    let (closed_items, locked_bids) =
+        repository::close_single_batch_and_items(&mut tx, auction_id, batch_id).await?;
+
+    let mut email_dispatches = Vec::new();
+    if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+        &mut tx,
+        auction_id,
+        &auction.title,
+        &auction.access_scope,
+        batch_id,
+        &existing.batch_name,
+        BatchNotificationEvent::Closed,
+    )
+    .await?
+    {
+        email_dispatches.push(dispatch);
+    }
 
     audit_service::record_in_tx(
         &mut tx,
@@ -1341,7 +1522,9 @@ pub async fn close_batch(
             )
             .metadata(json!({
                 "auction_id": auction_id,
+                "batch_name": existing.batch_name,
                 "closed_items": closed_items,
+                "locked_bids": locked_bids,
             })),
     )
     .await?;
@@ -1351,6 +1534,141 @@ pub async fn close_batch(
         .ok_or_else(|| AppError::not_found("Auction batch was not found"))?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
+    row_to_batch_response(updated)
+}
+
+/// Reopen a previously closed batch inside a published auction so customers can bid/revise on it
+/// again. Any other currently published batch in the auction is closed atomically so only one
+/// batch accepts customer bids at a time, and authorized customers are notified of every change.
+pub async fn reopen_batch(
+    state: &AppState,
+    ctx: &ClientContext,
+    admin: &AuthenticatedUser,
+    auction_id: Uuid,
+    batch_id: Uuid,
+) -> AppResult<AuctionBatchResponse> {
+    let mut tx = database::begin_tx(&state.db).await?;
+
+    let auction = repository::find_auction_by_id_for_update(&mut tx, auction_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Auction was not found"))?;
+
+    if auction.status != AuctionStatus::Published.as_str() {
+        return Err(AppError::validation_fields(
+            "Only batches inside a published auction can be reopened",
+            vec![FieldError::with_code(
+                "status",
+                "AUCTION_NOT_PUBLISHED",
+                "Parent auction must be published before reopening a batch",
+            )],
+        ));
+    }
+
+    let existing = repository::find_batch_by_id_in_tx(&mut tx, auction_id, batch_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Auction batch was not found"))?;
+
+    if existing.status != BatchStatus::Closed.as_str() {
+        return Err(AppError::validation_fields(
+            format!("Cannot reopen a batch in '{}' state", existing.status),
+            vec![FieldError::with_code(
+                "status",
+                "INVALID_TRANSITION",
+                "Only closed batches can be reopened",
+            )],
+        ));
+    }
+
+    // Keep single active open batch invariant: close any other currently published batch first.
+    let (other_closed_batches, other_closed_items, other_locked_bids) =
+        repository::close_other_published_batches_in_tx(&mut tx, auction_id, batch_id).await?;
+
+    let mut email_dispatches = Vec::new();
+    for (closed_id, closed_name) in &other_closed_batches {
+        audit_service::record_in_tx(
+            &mut tx,
+            AuditEvent::new(actions::BATCH_CLOSED, "auction_batch")
+                .actor(Some(admin.user_id))
+                .entity_id(Some(*closed_id))
+                .request_context(
+                    ctx.ip_address.clone(),
+                    ctx.user_agent.clone(),
+                    Some(ctx.request_id.clone()),
+                )
+                .metadata(json!({
+                    "auction_id": auction_id,
+                    "batch_name": closed_name,
+                    "reason": "auto_closed_by_batch_reopen",
+                    "superseded_by_batch_id": batch_id,
+                    "superseded_by_batch_name": existing.batch_name,
+                    "closed_items": other_closed_items,
+                    "locked_bids": other_locked_bids,
+                })),
+        )
+        .await?;
+
+        if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+            &mut tx,
+            auction_id,
+            &auction.title,
+            &auction.access_scope,
+            *closed_id,
+            closed_name,
+            BatchNotificationEvent::Closed,
+        )
+        .await?
+        {
+            email_dispatches.push(dispatch);
+        }
+    }
+
+    let (reopened_items, unlocked_bids) =
+        repository::reopen_single_batch_and_items(&mut tx, auction_id, batch_id).await?;
+
+    if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+        &mut tx,
+        auction_id,
+        &auction.title,
+        &auction.access_scope,
+        batch_id,
+        &existing.batch_name,
+        BatchNotificationEvent::Reopened,
+    )
+    .await?
+    {
+        email_dispatches.push(dispatch);
+    }
+
+    audit_service::record_in_tx(
+        &mut tx,
+        AuditEvent::new(actions::BATCH_REOPENED, "auction_batch")
+            .actor(Some(admin.user_id))
+            .entity_id(Some(batch_id))
+            .request_context(
+                ctx.ip_address.clone(),
+                ctx.user_agent.clone(),
+                Some(ctx.request_id.clone()),
+            )
+            .metadata(json!({
+                "auction_id": auction_id,
+                "batch_name": existing.batch_name,
+                "reopened_items": reopened_items,
+                "unlocked_bids": unlocked_bids,
+                "auto_closed_batches": other_closed_batches
+                    .iter()
+                    .map(|(id, name)| json!({ "id": id, "batch_name": name }))
+                    .collect::<Vec<_>>(),
+            })),
+    )
+    .await?;
+
+    let updated = repository::find_batch_by_id_in_tx(&mut tx, auction_id, batch_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Auction batch was not found"))?;
+
+    tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
     row_to_batch_response(updated)
 }
 

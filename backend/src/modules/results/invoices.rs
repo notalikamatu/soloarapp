@@ -66,11 +66,19 @@ pub async fn list_for_auction(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<AwardInvoiceResponse>> {
     bidding_repo::find_accessible_auction(&state.db, auction_id, admin)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
-    let rows = repository::list_invoice_lines(&state.db, Some(auction_id), None, None).await?;
+    let rows = repository::list_invoice_lines(
+        &state.db,
+        Some(auction_id),
+        auction_batch_id,
+        None,
+        None,
+    )
+    .await?;
     Ok(summarize(&rows))
 }
 
@@ -79,7 +87,7 @@ pub async fn list_for_customer(
     customer: &AuthenticatedUser,
 ) -> AppResult<Vec<AwardInvoiceResponse>> {
     let rows =
-        repository::list_invoice_lines(&state.db, None, None, Some(customer.user_id)).await?;
+        repository::list_invoice_lines(&state.db, None, None, None, Some(customer.user_id)).await?;
     Ok(summarize(&rows))
 }
 
@@ -91,8 +99,14 @@ pub async fn download(
     import_id: Uuid,
     customer_id: Uuid,
 ) -> AppResult<DownloadFilePayload> {
-    let rows =
-        repository::list_invoice_lines(&state.db, None, Some(import_id), Some(customer_id)).await?;
+    let rows = repository::list_invoice_lines(
+        &state.db,
+        None,
+        None,
+        Some(import_id),
+        Some(customer_id),
+    )
+    .await?;
     let first = rows
         .first()
         .ok_or_else(|| AppError::not_found("No awarded lots were found for this bidder"))?;

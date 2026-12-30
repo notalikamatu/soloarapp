@@ -214,15 +214,29 @@ fn multi_sheet_xlsx_and_column_exclusion_roundtrip() {
         "Description".to_string(),
         "Disposition".to_string(),
         "Quantity".to_string(),
-        "Unit Offer Price".to_string(),
-        "Username".to_string(),
+        "Unit_Offer_Price".to_string(),
+        "Code".to_string(),
+        "Sales Customer".to_string(),
         "Bid Count".to_string(),
     ];
 
-    let excluded = vec!["Username".to_string(), "Bid Count".to_string()];
-    let verizon_cols = filter_excluded_columns(&all_cols, &excluded);
-    assert_eq!(verizon_cols.len(), 7);
-    assert!(!verizon_cols.contains(&"Username".to_string()));
+    let excluded = vec!["Bid Count".to_string()];
+    let wess_cols = filter_excluded_columns(&all_cols, &excluded);
+    assert_eq!(
+        wess_cols,
+        vec![
+            "Listing Id",
+            "OEM",
+            "SKU",
+            "Description",
+            "Disposition",
+            "Quantity",
+            "Unit_Offer_Price",
+            "Code",
+            "Sales Customer",
+        ]
+    );
+    assert!(!wess_cols.contains(&"Bid Count".to_string()));
 
     let mut row1 = BTreeMap::new();
     row1.insert("Listing Id".to_string(), "10935073".to_string());
@@ -231,13 +245,15 @@ fn multi_sheet_xlsx_and_column_exclusion_roundtrip() {
     row1.insert("Description".to_string(), "IPHONE 12 64 WHITE".to_string());
     row1.insert("Disposition".to_string(), "DNC".to_string());
     row1.insert("Quantity".to_string(), "90".to_string());
-    row1.insert("Unit Offer Price".to_string(), "215.50".to_string());
+    row1.insert("Unit_Offer_Price".to_string(), "215.50".to_string());
+    row1.insert("Code".to_string(), "N/A".to_string());
+    row1.insert("Sales Customer".to_string(), "alex_buyer".to_string());
 
     let sheet1 = ExportSheetPayload {
         sheet_name: "122126-4I".to_string(),
-        headers: verizon_cols.clone(),
+        headers: wess_cols.clone(),
         rows: vec![row1.clone()],
-        money_columns: HashSet::from(["Unit Offer Price".to_string()]),
+        money_columns: HashSet::from(["Unit_Offer_Price".to_string()]),
         integer_columns: HashSet::from(["Quantity".to_string()]),
     };
 
@@ -245,9 +261,9 @@ fn multi_sheet_xlsx_and_column_exclusion_roundtrip() {
     row2.insert("Listing Id".to_string(), "10930113".to_string());
     let sheet2 = ExportSheetPayload {
         sheet_name: "122126-3T".to_string(),
-        headers: verizon_cols.clone(),
+        headers: wess_cols.clone(),
         rows: vec![row2],
-        money_columns: HashSet::from(["Unit Offer Price".to_string()]),
+        money_columns: HashSet::from(["Unit_Offer_Price".to_string()]),
         integer_columns: HashSet::from(["Quantity".to_string()]),
     };
 
@@ -255,12 +271,17 @@ fn multi_sheet_xlsx_and_column_exclusion_roundtrip() {
     let parsed_4i = parse_spreadsheet(&xlsx, SpreadsheetFormat::Xlsx, Some("122126-4I"))
         .expect("parse sheet 122126-4I");
     assert_eq!(parsed_4i.available_worksheets, vec!["122126-4I", "122126-3T"]);
-    assert_eq!(parsed_4i.headers, verizon_cols);
+    assert_eq!(parsed_4i.headers, wess_cols);
     assert_eq!(parsed_4i.rows[0].cells.get("Listing Id").unwrap(), "10935073");
+    assert_eq!(parsed_4i.rows[0].cells.get("Code").unwrap(), "N/A");
+    assert_eq!(
+        parsed_4i.rows[0].cells.get("Sales Customer").unwrap(),
+        "alex_buyer"
+    );
 
-    let csv = generate_csv_bytes(&verizon_cols, &[row1]).expect("csv");
+    let csv = generate_csv_bytes(&wess_cols, &[row1]).expect("csv");
     let parsed_csv = parse_spreadsheet(&csv, SpreadsheetFormat::Csv, None).expect("parse csv");
-    assert_eq!(parsed_csv.headers, verizon_cols);
+    assert_eq!(parsed_csv.headers, wess_cols);
 }
 
 #[test]

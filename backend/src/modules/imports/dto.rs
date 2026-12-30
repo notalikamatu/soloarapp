@@ -249,6 +249,64 @@ pub struct ConfirmImportResponse {
     pub message: String,
 }
 
+/// Request to confirm and publish multiple uploaded import files/sheets at once.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct BulkConfirmImportsRequest {
+    pub import_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub skip_error_rows: Option<bool>,
+    #[serde(default)]
+    pub publish_immediately: Option<bool>,
+}
+
+/// Per-file outcome returned by `POST /api/v1/imports/bulk-confirm`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BulkConfirmImportItemOutcome {
+    pub import_id: Uuid,
+    pub original_filename: Option<String>,
+    pub worksheet_name: Option<String>,
+    pub success: bool,
+    pub imported_items: u64,
+    pub skipped_error_rows: u64,
+    pub batch_published: bool,
+    pub message: String,
+}
+
+/// Aggregate result returned after bulk-confirming multiple import files/sheets.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BulkConfirmImportsResponse {
+    pub total_requested: usize,
+    pub published_count: usize,
+    pub failed_count: usize,
+    pub total_imported_items: u64,
+    pub total_skipped_error_rows: u64,
+    pub results: Vec<BulkConfirmImportItemOutcome>,
+    pub message: String,
+}
+
+/// Request to create separate import workspaces from additional worksheets of a multi-sheet Excel file,
+/// optionally confirming & publishing them (and the parent worksheet) immediately in one go.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ExtractWorksheetsRequest {
+    pub worksheet_names: Vec<String>,
+    #[serde(default)]
+    pub include_current_worksheet: Option<bool>,
+    #[serde(default)]
+    pub confirm_immediately: Option<bool>,
+    #[serde(default)]
+    pub skip_error_rows: Option<bool>,
+    #[serde(default)]
+    pub publish_immediately: Option<bool>,
+}
+
+/// Result of extracting (and optionally publishing) multiple worksheets from one Excel workbook.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExtractWorksheetsResponse {
+    pub created_imports: Vec<ImportResponse>,
+    pub bulk_confirm: Option<BulkConfirmImportsResponse>,
+    pub message: String,
+}
+
 /// Reusable saved column mapping template (`import_column_mappings`).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ColumnMappingTemplateResponse {

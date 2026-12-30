@@ -47,6 +47,8 @@ interface QueuedSheet {
 
 export interface ReturnedSheetsPanelProps {
   auctionId: string;
+  auctionBatchId?: string;
+  batchName?: string;
   sheets: AdminBidSheetSummary[];
   onSaved: () => void;
   onViewAggregated?: () => void;
@@ -110,6 +112,8 @@ function Figure({ label, value }: { label: string; value: string }) {
 /** Upload of bid sheets sent back by bidders who do not use the platform. */
 export function ReturnedSheetsPanel({
   auctionId,
+  auctionBatchId,
+  batchName,
   sheets,
   onSaved,
   onViewAggregated,
@@ -153,7 +157,12 @@ export function ReturnedSheetsPanel({
 
     for (const item of queued) {
       try {
-        const { data } = await biddersApi.previewSheet(auctionId, item.file);
+        const { data } = await biddersApi.previewSheet(
+          auctionId,
+          item.file,
+          undefined,
+          auctionBatchId || undefined,
+        );
         patchItem(item.key, {
           preview: data,
           importId: data.import_id ?? "",
@@ -177,6 +186,7 @@ export function ReturnedSheetsPanel({
         auctionId,
         item.file,
         nextImportId,
+        auctionBatchId || undefined,
       );
       patchItem(item.key, {
         preview: data,
@@ -220,6 +230,7 @@ export function ReturnedSheetsPanel({
         const { data } = await biddersApi.uploadSheet(auctionId, {
           file: item.file,
           importId: item.importId,
+          auctionBatchId: auctionBatchId || undefined,
           bidder: existingId
             ? { customerId: existingId }
             : { shortName: name, billToName: item.billTo.trim() || undefined },
@@ -268,14 +279,24 @@ export function ReturnedSheetsPanel({
     <div className="space-y-4">
       <div className="space-y-3">
         <div>
-          <h3 className="text-sm font-semibold text-foreground">
-            Upload offline client bid files
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-foreground">
+              Upload offline client bid files
+            </h3>
+            {batchName ? (
+              <Badge variant="secondary">Batch: {batchName}</Badge>
+            ) : null}
+          </div>
           <p className="text-xs text-muted-foreground">
             Upload Excel or CSV bid files from clients who do not bid on the
-            platform. The client&apos;s name is read automatically from each
-            filename, and their offers merge directly into Highest-Bid
-            Aggregation.
+            platform. Files only match and aggregate against sheets inside{" "}
+            {batchName ? (
+              <strong className="text-foreground">{batchName}</strong>
+            ) : (
+              "the selected batch"
+            )}
+            , and the client&apos;s name is read automatically from each
+            filename.
           </p>
         </div>
         <FileDropzone
@@ -284,8 +305,16 @@ export function ReturnedSheetsPanel({
           files={[]}
           onFilesChange={(files) => void handleFiles(files)}
           disabled={isSaving || sheets.length === 0}
-          title="Drop client bid files (.xlsx, .xls, or .csv)"
-          subtitle="e.g. “Mobi 122226-4T.xlsx”, “122226-4T_Acme.xlsx”, or “Acme Wireless.xlsx”"
+          title={
+            sheets.length === 0
+              ? "No published bid sheets in this batch yet"
+              : "Drop client bid files (.xlsx, .xls, or .csv)"
+          }
+          subtitle={
+            sheets.length === 0
+              ? "Publish Verizon sheets into this batch on the Imports page first."
+              : "e.g. “Mobi 122226-4T.xlsx”, “122226-4T_Acme.xlsx”, or “Acme Wireless.xlsx”"
+          }
         />
       </div>
 

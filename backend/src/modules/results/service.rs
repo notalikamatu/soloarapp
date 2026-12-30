@@ -23,6 +23,7 @@ use crate::modules::exports::generator::{
 };
 use crate::modules::exports::model::ExportFileFormat;
 use crate::modules::exports::repository as exports_repo;
+use crate::modules::exports::workbooks::LotFacts;
 use crate::modules::imports::dto::DownloadFilePayload;
 use crate::modules::imports::parser::{
     detect_and_validate_format, json_value_to_cell_map, parse_non_negative_price,
@@ -113,11 +114,13 @@ fn result_row_to_response(row: AuctionResultRecordRow, include_internal_spread: 
 ///
 /// Each `Listing Id` is compared with the price in our latest submission (`highest_bid_snapshots`),
 /// falling back to live highest bids when nothing was exported.
+#[allow(clippy::too_many_arguments)]
 pub async fn match_verizon_won_bids(
     state: &AppState,
     ctx: &ClientContext,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     export_id: Option<Uuid>,
     original_filename: String,
     file_bytes: Vec<u8>,
@@ -200,7 +203,8 @@ pub async fn match_verizon_won_bids(
         expected_verizon_price: Option<Decimal>,
     }
 
-    let item_batches = repository::fetch_item_batch_map(&state.db, auction_id).await?;
+    let item_batches =
+        repository::fetch_item_batch_map(&state.db, auction_id, auction_batch_id).await?;
     let batch_by_item: HashMap<Uuid, (Uuid, Option<Uuid>)> = item_batches
         .into_iter()
         .map(|(item_id, batch_id, import_id)| (item_id, (batch_id, import_id)))
@@ -213,7 +217,8 @@ pub async fn match_verizon_won_bids(
     let snapshots = if let Some(exp_id) = export_id {
         exports_repo::fetch_all_snapshots_for_export(&state.db, exp_id, false).await?
     } else {
-        exports_repo::fetch_latest_snapshots_for_auction(&state.db, auction_id).await?
+        exports_repo::fetch_latest_snapshots_for_auction(&state.db, auction_id, auction_batch_id)
+            .await?
     };
 
     for snap in snapshots {
@@ -241,10 +246,15 @@ pub async fn match_verizon_won_bids(
         }
     }
 
-    // 2. Fill any remaining listings in the auction from live aggregated highest bids + active deductions
-    let live_agg =
-        bidding_repo::fetch_all_aggregated_bids_for_export(&state.db, auction_id, None, true)
-            .await?;
+    // 2. Fill any remaining listings in the auction (or selected batch) from live aggregated highest bids + active deductions
+    let live_agg = bidding_repo::fetch_all_aggregated_bids_for_export(
+        &state.db,
+        auction_id,
+        auction_batch_id,
+        None,
+        true,
+    )
+    .await?;
     for row in live_agg {
         let key = row.source_item_id.trim().to_ascii_lowercase();
         let (inv_deduct, expected_vz) = if let Some(up) = row.winning_unit_price {
@@ -275,6 +285,7 @@ pub async fn match_verizon_won_bids(
     let mut tx = database::begin_tx(&state.db).await?;
     let source_file_id = repository::insert_results_original_file_in_tx(
         &mut tx,
+        auction_batch_id,
         &safe_name,
         format.content_type(),
         byte_size,
@@ -318,7 +329,11 @@ pub async fn match_verizon_won_bids(
             unmatched_rows.push(UnmatchedWonRow {
                 row_number: row.row_number,
                 listing_id: Some(raw_listing.to_string()),
-                reason: format!("Listing Id '{raw_listing}' was not found in this auction"),
+                reason: if auction_batch_id.is_some() {
+                    format!("Listing Id '{raw_listing}' was not found in the selected batch")
+                } else {
+                    format!("Listing Id '{raw_listing}' was not found in this auction")
+                },
             });
             continue;
         };
@@ -431,21 +446,30 @@ pub async fn match_verizon_won_bids(
 
     if seen_items.is_empty() {
         return Err(AppError::validation_fields(
-            "None of the listings in this file belong to the selected auction",
+            if auction_batch_id.is_some() {
+                "None of the listings in this file belong to the selected batch"
+            } else {
+                "None of the listings in this file belong to the selected auction"
+            },
             vec![FieldError::with_code(
                 "file",
                 "NO_MATCHING_LISTINGS",
-                "Check that you chose the right auction for this award file",
+                if auction_batch_id.is_some() {
+                    "Check that you chose the right batch for this award file"
+                } else {
+                    "Check that you chose the right auction for this award file"
+                },
             )],
         ));
     }
 
     // Anything we submitted on these sales that Verizon left out was not awarded to us. A result that
     // is already on record stays, so awards split over several files add up.
-    let already_recorded: HashSet<Uuid> = repository::items_with_results_in_tx(&mut tx, auction_id)
-        .await?
-        .into_iter()
-        .collect();
+    let already_recorded: HashSet<Uuid> =
+        repository::items_with_results_in_tx(&mut tx, auction_id, auction_batch_id)
+            .await?
+            .into_iter()
+            .collect();
     let mut not_awarded_count = 0_usize;
     for candidate in winner_lookup.values() {
         let in_sale = candidate
@@ -510,6 +534,7 @@ pub async fn match_verizon_won_bids(
                 Some(ctx.request_id.clone()),
             )
             .metadata(json!({
+                "auction_batch_id": auction_batch_id,
                 "export_id": export_id,
                 "source_file_id": source_file_id,
                 "uploaded_filename": safe_name,
@@ -527,14 +552,16 @@ pub async fn match_verizon_won_bids(
 
     tx.commit().await?;
 
-    let winners_by_customer = repository::list_auction_customer_winners(&state.db, auction_id)
-        .await?
-        .into_iter()
-        .map(winner_summary_to_response)
-        .collect();
+    let winners_by_customer =
+        repository::list_auction_customer_winners(&state.db, auction_id, auction_batch_id)
+            .await?
+            .into_iter()
+            .map(winner_summary_to_response)
+            .collect();
 
     Ok(MatchVerizonWonResponse {
         auction_id,
+        auction_batch_id,
         export_id,
         uploaded_filename: safe_name,
         source_file_id,
@@ -676,20 +703,22 @@ pub async fn list_results(
     ))
 }
 
-/// Grouped per-customer winner breakdown for an auction (admin only).
+/// Grouped per-customer winner breakdown for an auction (admin only, optionally filtered by batch).
 pub async fn list_auction_winners(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<CustomerWinnerSummaryResponse>> {
     let _auction = bidding_repo::find_accessible_auction(&state.db, auction_id, admin)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
-    let rows = repository::list_auction_customer_winners(&state.db, auction_id).await?;
+    let rows =
+        repository::list_auction_customer_winners(&state.db, auction_id, auction_batch_id).await?;
     Ok(rows.into_iter().map(winner_summary_to_response).collect())
 }
 
-/// Download all auction won lots OR a single winning customer's won lots sheet (`.xlsx` or `.csv`).
+/// Download all auction (or chosen batch) won lots OR a single winning customer's won lots sheet (`.xlsx` or `.csv`).
 pub async fn download_auction_winners(
     state: &AppState,
     ctx: &ClientContext,
@@ -701,9 +730,13 @@ pub async fn download_auction_winners(
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
-    let rows =
-        repository::fetch_won_results_for_download(&state.db, auction_id, query.customer_id)
-            .await?;
+    let rows = repository::fetch_won_results_for_download(
+        &state.db,
+        auction_id,
+        query.auction_batch_id,
+        query.customer_id,
+    )
+    .await?;
 
     let customer_token = if let Some(cid) = query.customer_id {
         let uname = bidding_repo::find_username_by_id(&state.db, cid)
@@ -724,41 +757,49 @@ pub async fn download_auction_winners(
 
     let headers = if internal_mode {
         vec![
-            "Source File".to_string(),
             "Listing Id".to_string(),
             "OEM".to_string(),
             "SKU".to_string(),
             "Description".to_string(),
             "Disposition".to_string(),
             "Quantity".to_string(),
-            "Winning Username".to_string(),
+            "Unit_Offer_Price".to_string(),
+            "Code".to_string(),
+            "Sales Customer".to_string(),
             "Winning Customer".to_string(),
             "Verizon Award Price".to_string(),
             "Deduction Added Back".to_string(),
-            "Customer Restored Price".to_string(),
             "Verizon Extended Cost".to_string(),
             "Customer Extended Total".to_string(),
             "Realized Margin".to_string(),
+            "Source File".to_string(),
         ]
     } else {
         vec![
-            "Source File".to_string(),
             "Listing Id".to_string(),
             "OEM".to_string(),
             "SKU".to_string(),
             "Description".to_string(),
             "Disposition".to_string(),
             "Quantity".to_string(),
-            "Winning Username".to_string(),
-            "Winning Customer".to_string(),
-            "Unit Offer Price".to_string(),
+            "Unit_Offer_Price".to_string(),
+            "Code".to_string(),
+            "Sales Customer".to_string(),
             "Extended Total".to_string(),
+            "Source File".to_string(),
         ]
     };
 
     let mut out_rows = Vec::with_capacity(rows.len());
     for row in rows {
-        let raw = json_value_to_cell_map(&row.raw_row_data);
+        let lot = LotFacts::from_row(
+            &row.source_item_id,
+            row.quantity,
+            &row.raw_row_data,
+            row.category.as_deref(),
+            row.grade.as_deref(),
+            row.description.as_deref(),
+        );
         let qty = Decimal::from(row.quantity);
         let restored_unit = row.final_price.or(row.winning_bid_amount);
         let restored_ext = restored_unit.map(|p| format_money(p * qty));
@@ -767,6 +808,28 @@ pub async fn download_auction_winners(
         let margin_ext = format_money(row.applied_deduction * qty);
 
         let mut cells = BTreeMap::new();
+        cells.insert("Listing Id".to_string(), lot.listing_id);
+        cells.insert("OEM".to_string(), lot.oem);
+        cells.insert("SKU".to_string(), lot.sku);
+        cells.insert("Description".to_string(), lot.description);
+        cells.insert("Disposition".to_string(), lot.disposition);
+        cells.insert("Quantity".to_string(), row.quantity.to_string());
+        cells.insert(
+            "Unit_Offer_Price".to_string(),
+            restored_unit.map(format_money).unwrap_or_default(),
+        );
+        cells.insert(
+            "Code".to_string(),
+            if lot.code.is_empty() {
+                "N/A".to_string()
+            } else {
+                lot.code
+            },
+        );
+        cells.insert(
+            "Sales Customer".to_string(),
+            row.winning_username.unwrap_or_default(),
+        );
         cells.insert(
             "Source File".to_string(),
             row.original_filename
@@ -774,40 +837,12 @@ pub async fn download_auction_winners(
                 .map(original_filename_stem)
                 .unwrap_or_default(),
         );
-        cells.insert("Listing Id".to_string(), row.source_item_id);
-        cells.insert(
-            "OEM".to_string(),
-            raw.get("OEM")
-                .cloned()
-                .or(row.category)
-                .unwrap_or_default(),
-        );
-        cells.insert("SKU".to_string(), raw.get("SKU").cloned().unwrap_or_default());
-        cells.insert(
-            "Description".to_string(),
-            raw.get("Description")
-                .cloned()
-                .or(row.description)
-                .unwrap_or_default(),
-        );
-        cells.insert(
-            "Disposition".to_string(),
-            raw.get("Disposition")
-                .cloned()
-                .or(row.grade)
-                .unwrap_or_default(),
-        );
-        cells.insert("Quantity".to_string(), row.quantity.to_string());
-        cells.insert(
-            "Winning Username".to_string(),
-            row.winning_username.unwrap_or_default(),
-        );
-        cells.insert(
-            "Winning Customer".to_string(),
-            row.winning_full_name.unwrap_or_default(),
-        );
 
         if internal_mode {
+            cells.insert(
+                "Winning Customer".to_string(),
+                row.winning_full_name.unwrap_or_default(),
+            );
             cells.insert(
                 "Verizon Award Price".to_string(),
                 vz_unit.map(format_money).unwrap_or_default(),
@@ -816,10 +851,6 @@ pub async fn download_auction_winners(
                 "Deduction Added Back".to_string(),
                 format_money(row.applied_deduction),
             );
-            cells.insert(
-                "Customer Restored Price".to_string(),
-                restored_unit.map(format_money).unwrap_or_default(),
-            );
             cells.insert("Verizon Extended Cost".to_string(), vz_ext.unwrap_or_default());
             cells.insert(
                 "Customer Extended Total".to_string(),
@@ -827,10 +858,6 @@ pub async fn download_auction_winners(
             );
             cells.insert("Realized Margin".to_string(), margin_ext);
         } else {
-            cells.insert(
-                "Unit Offer Price".to_string(),
-                restored_unit.map(format_money).unwrap_or_default(),
-            );
             cells.insert("Extended Total".to_string(), restored_ext.unwrap_or_default());
         }
         out_rows.push(cells);
@@ -863,11 +890,10 @@ pub async fn download_auction_winners(
         headers: headers.clone(),
         rows: out_rows.clone(),
         money_columns: HashSet::from([
-            "Unit Offer Price".to_string(),
+            "Unit_Offer_Price".to_string(),
             "Extended Total".to_string(),
             "Verizon Award Price".to_string(),
             "Deduction Added Back".to_string(),
-            "Customer Restored Price".to_string(),
             "Verizon Extended Cost".to_string(),
             "Customer Extended Total".to_string(),
             "Realized Margin".to_string(),
@@ -893,6 +919,7 @@ pub async fn download_auction_winners(
                 Some(ctx.request_id.clone()),
             )
             .metadata(json!({
+                "auction_batch_id": query.auction_batch_id,
                 "customer_id": query.customer_id,
                 "filename": filename,
                 "format": format.as_str(),

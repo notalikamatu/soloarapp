@@ -12,6 +12,10 @@ pub fn router() -> Router<AppState> {
             get(handler::list_imports).post(handler::upload_import),
         )
         .route(
+            "/imports/bulk-confirm",
+            post(handler::bulk_confirm_imports),
+        )
+        .route(
             "/imports/mappings",
             get(handler::list_mapping_templates).post(handler::create_mapping_template),
         )
@@ -43,4 +47,8 @@ pub fn router() -> Router<AppState> {
         .route("/imports/{id}/original", get(handler::download_original))
         .route("/imports/{id}/export", get(handler::export_converted))
         .route("/imports/{id}/confirm", post(handler::confirm_import))
+        .route(
+            "/imports/{id}/extract-worksheets",
+            post(handler::extract_worksheets),
+        )
 }

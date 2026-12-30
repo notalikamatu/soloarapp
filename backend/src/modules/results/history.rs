@@ -18,7 +18,6 @@ use crate::modules::exports::generator::{
 };
 use crate::modules::exports::model::ExportFileFormat;
 use crate::modules::imports::dto::DownloadFilePayload;
-use crate::modules::imports::parser::json_value_to_cell_map;
 use crate::shared::{AppError, AppResult, PaginationMeta, PaginationParams};
 
 /// Customer-facing private bid outcome state (never reveals competing bids or internal spreads).
@@ -567,17 +566,27 @@ pub async fn download_customer_history(
     let rows: Vec<CustomerHistoryItemRow> =
         list_qb.build_query_as().fetch_all(&state.db).await?;
 
+    let sales_customer = customer
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| customer.email.split('@').next().unwrap_or("customer"))
+        .to_string();
+
     let headers = vec![
-        "Auction".to_string(),
-        "Source File".to_string(),
         "Listing Id".to_string(),
         "OEM".to_string(),
         "SKU".to_string(),
         "Description".to_string(),
         "Disposition".to_string(),
         "Quantity".to_string(),
-        "Your Unit Offer".to_string(),
-        "Your Extended Offer".to_string(),
+        "Unit_Offer_Price".to_string(),
+        "Code".to_string(),
+        "Sales Customer".to_string(),
+        "Auction".to_string(),
+        "Source File".to_string(),
+        "Extended Offer".to_string(),
         "Outcome".to_string(),
         "Awarded Unit Price".to_string(),
         "Awarded Extended Total".to_string(),
@@ -587,7 +596,14 @@ pub async fn download_customer_history(
 
     let mut out_rows = Vec::with_capacity(rows.len());
     for row in rows {
-        let raw = json_value_to_cell_map(&row.raw_row_data);
+        let lot = crate::modules::exports::workbooks::LotFacts::from_row(
+            &row.source_item_id,
+            row.quantity,
+            &row.raw_row_data,
+            row.category.as_deref(),
+            row.grade.as_deref(),
+            row.description.as_deref(),
+        );
         let outcome = parse_outcome_enum(&row.derived_outcome);
         let qty = Decimal::from(row.quantity);
         let your_ext = (row.your_unit_offer * qty).round_dp(2);
@@ -599,6 +615,25 @@ pub async fn download_customer_history(
         let awarded_ext = awarded.map(|p| (p * qty).round_dp(2));
 
         let mut cells = BTreeMap::new();
+        cells.insert("Listing Id".to_string(), lot.listing_id);
+        cells.insert("OEM".to_string(), lot.oem);
+        cells.insert("SKU".to_string(), lot.sku);
+        cells.insert("Description".to_string(), lot.description);
+        cells.insert("Disposition".to_string(), lot.disposition);
+        cells.insert("Quantity".to_string(), row.quantity.to_string());
+        cells.insert(
+            "Unit_Offer_Price".to_string(),
+            format_money(row.your_unit_offer),
+        );
+        cells.insert(
+            "Code".to_string(),
+            if lot.code.is_empty() {
+                "N/A".to_string()
+            } else {
+                lot.code
+            },
+        );
+        cells.insert("Sales Customer".to_string(), sales_customer.clone());
         cells.insert("Auction".to_string(), row.auction_title);
         cells.insert(
             "Source File".to_string(),
@@ -607,36 +642,7 @@ pub async fn download_customer_history(
                 .map(original_filename_stem)
                 .unwrap_or_default(),
         );
-        cells.insert("Listing Id".to_string(), row.source_item_id);
-        cells.insert(
-            "OEM".to_string(),
-            raw.get("OEM").cloned().or(row.category).unwrap_or_default(),
-        );
-        cells.insert(
-            "SKU".to_string(),
-            crate::modules::pricing::model::extract_sku_from_raw_row(&row.raw_row_data)
-                .unwrap_or_default(),
-        );
-        cells.insert(
-            "Description".to_string(),
-            raw.get("Description")
-                .cloned()
-                .or(row.description)
-                .unwrap_or_default(),
-        );
-        cells.insert(
-            "Disposition".to_string(),
-            raw.get("Disposition")
-                .cloned()
-                .or(row.grade)
-                .unwrap_or_default(),
-        );
-        cells.insert("Quantity".to_string(), row.quantity.to_string());
-        cells.insert(
-            "Your Unit Offer".to_string(),
-            format_money(row.your_unit_offer),
-        );
-        cells.insert("Your Extended Offer".to_string(), format_money(your_ext));
+        cells.insert("Extended Offer".to_string(), format_money(your_ext));
         cells.insert("Outcome".to_string(), outcome.display_label().to_string());
         cells.insert(
             "Awarded Unit Price".to_string(),
@@ -672,8 +678,8 @@ pub async fn download_customer_history(
         headers: headers.clone(),
         rows: out_rows.clone(),
         money_columns: HashSet::from([
-            "Your Unit Offer".to_string(),
-            "Your Extended Offer".to_string(),
+            "Unit_Offer_Price".to_string(),
+            "Extended Offer".to_string(),
             "Awarded Unit Price".to_string(),
             "Awarded Extended Total".to_string(),
         ]),

@@ -432,11 +432,11 @@ pub async fn list_batches_for_auction(
 ) -> AppResult<Vec<AuctionBatchRow>> {
     let sql = if customer_only_visible {
         format!(
-            "SELECT {BATCH_SELECT_COLUMNS} FROM auction_batches b WHERE b.auction_id = $1 AND b.status IN ('published', 'closed') ORDER BY b.batch_date DESC NULLS LAST, b.created_at DESC"
+            "SELECT {BATCH_SELECT_COLUMNS} FROM auction_batches b WHERE b.auction_id = $1 AND b.status IN ('published', 'closed') ORDER BY (b.status = 'published') DESC, b.created_at DESC, b.id DESC"
         )
     } else {
         format!(
-            "SELECT {BATCH_SELECT_COLUMNS} FROM auction_batches b WHERE b.auction_id = $1 ORDER BY b.batch_date DESC NULLS LAST, b.created_at DESC"
+            "SELECT {BATCH_SELECT_COLUMNS} FROM auction_batches b WHERE b.auction_id = $1 ORDER BY b.created_at DESC, b.id DESC"
         )
     };
 
@@ -445,6 +445,26 @@ pub async fn list_batches_for_auction(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// Find the most recently created batch for an auction inside an active transaction.
+pub async fn find_newest_batch_id_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+) -> AppResult<Option<Uuid>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM auction_batches
+        WHERE auction_id = $1
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(auction_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(id)
 }
 
 pub async fn find_batch_by_id_in_tx(
@@ -536,17 +556,18 @@ pub async fn delete_batch(
 }
 
 /// Publish all open (`draft` / `ready_for_review`) batches (or specific `batch_ids`) and their `draft` items.
+/// Returns `(published_batches_as_(id, batch_name), published_items_count)`.
 pub async fn publish_batches_and_items(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
     specific_batch_ids: Option<&[Uuid]>,
-) -> AppResult<(u64, u64)> {
-    let published_batch_ids: Vec<Uuid> = match specific_batch_ids {
+) -> AppResult<(Vec<(Uuid, String)>, u64)> {
+    let published_batches: Vec<(Uuid, String)> = match specific_batch_ids {
         Some(ids) => {
             if ids.is_empty() {
-                return Ok((0, 0));
+                return Ok((Vec::new(), 0));
             }
-            sqlx::query_scalar(
+            sqlx::query_as(
                 r#"
                 UPDATE auction_batches
                 SET
@@ -555,7 +576,7 @@ pub async fn publish_batches_and_items(
                 WHERE auction_id = $1
                   AND id = ANY($2)
                   AND status IN ('draft', 'ready_for_review')
-                RETURNING id
+                RETURNING id, batch_name
                 "#,
             )
             .bind(auction_id)
@@ -564,7 +585,7 @@ pub async fn publish_batches_and_items(
             .await?
         }
         None => {
-            sqlx::query_scalar(
+            sqlx::query_as(
                 r#"
                 UPDATE auction_batches
                 SET
@@ -572,7 +593,7 @@ pub async fn publish_batches_and_items(
                     published_at = COALESCE(published_at, NOW())
                 WHERE auction_id = $1
                   AND status IN ('draft', 'ready_for_review')
-                RETURNING id
+                RETURNING id, batch_name
                 "#,
             )
             .bind(auction_id)
@@ -581,9 +602,11 @@ pub async fn publish_batches_and_items(
         }
     };
 
-    if published_batch_ids.is_empty() {
-        return Ok((0, 0));
+    if published_batches.is_empty() {
+        return Ok((Vec::new(), 0));
     }
+
+    let published_batch_ids: Vec<Uuid> = published_batches.iter().map(|(id, _)| *id).collect();
 
     let items_result = sqlx::query(
         r#"
@@ -599,18 +622,233 @@ pub async fn publish_batches_and_items(
     .execute(&mut **tx)
     .await?;
 
+    Ok((published_batches, items_result.rows_affected()))
+}
+
+/// Automatically close every previous open (`draft`, `ready_for_review`, `published`) batch in
+/// `auction_id` whenever a newer batch is created, closing their items and locking active bids.
+/// Returns `(closed_batches_as_(id, batch_name, previous_status), closed_items, locked_bids)`.
+pub async fn close_previous_open_batches_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+    newest_batch_id: Uuid,
+) -> AppResult<(Vec<(Uuid, String, String)>, u64, u64)> {
+    let target_batches: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"
+        SELECT id, batch_name, status
+        FROM auction_batches
+        WHERE auction_id = $1
+          AND id <> $2
+          AND status IN ('draft', 'ready_for_review', 'published')
+        FOR UPDATE
+        "#,
+    )
+    .bind(auction_id)
+    .bind(newest_batch_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if target_batches.is_empty() {
+        return Ok((target_batches, 0, 0));
+    }
+
+    let closed_ids: Vec<Uuid> = target_batches.iter().map(|(id, _, _)| *id).collect();
+
+    sqlx::query(
+        r#"
+        UPDATE auction_batches
+        SET status = 'closed'
+        WHERE auction_id = $1
+          AND id = ANY($2)
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    let items_result = sqlx::query(
+        r#"
+        UPDATE auction_items
+        SET availability_status = 'closed'
+        WHERE auction_id = $1
+          AND auction_batch_id = ANY($2)
+          AND availability_status IN ('draft', 'published')
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    let bids_result = sqlx::query(
+        r#"
+        UPDATE bid_items bi
+        SET status = 'locked'
+        FROM auction_items ai
+        WHERE ai.id = bi.auction_item_id
+          AND bi.auction_id = $1
+          AND ai.auction_batch_id = ANY($2)
+          AND bi.status IN ('submitted', 'revised')
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
     Ok((
-        u64::try_from(published_batch_ids.len()).unwrap_or(0),
+        target_batches,
         items_result.rows_affected(),
+        bids_result.rows_affected(),
     ))
 }
 
-/// Close a single batch and mark its published items `closed`.
+/// Close any other currently `published` batch in `auction_id` before opening/reopening `target_batch_id`
+/// so at most one batch accepts customer bids at any time.
+pub async fn close_other_published_batches_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+    target_batch_id: Uuid,
+) -> AppResult<(Vec<(Uuid, String)>, u64, u64)> {
+    let other_published: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"
+        SELECT id, batch_name
+        FROM auction_batches
+        WHERE auction_id = $1
+          AND id <> $2
+          AND status = 'published'
+        FOR UPDATE
+        "#,
+    )
+    .bind(auction_id)
+    .bind(target_batch_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if other_published.is_empty() {
+        return Ok((other_published, 0, 0));
+    }
+
+    let closed_ids: Vec<Uuid> = other_published.iter().map(|(id, _)| *id).collect();
+
+    sqlx::query(
+        r#"
+        UPDATE auction_batches
+        SET status = 'closed'
+        WHERE auction_id = $1
+          AND id = ANY($2)
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    let items_result = sqlx::query(
+        r#"
+        UPDATE auction_items
+        SET availability_status = 'closed'
+        WHERE auction_id = $1
+          AND auction_batch_id = ANY($2)
+          AND availability_status = 'published'
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    let bids_result = sqlx::query(
+        r#"
+        UPDATE bid_items bi
+        SET status = 'locked'
+        FROM auction_items ai
+        WHERE ai.id = bi.auction_item_id
+          AND bi.auction_id = $1
+          AND ai.auction_batch_id = ANY($2)
+          AND bi.status IN ('submitted', 'revised')
+        "#,
+    )
+    .bind(auction_id)
+    .bind(&closed_ids)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok((
+        other_published,
+        items_result.rows_affected(),
+        bids_result.rows_affected(),
+    ))
+}
+
+/// Reopen a `closed` batch inside a published auction: restores `closed`/`draft` items to
+/// `published` and unlocks previously `locked` bids so customers can bid and revise again.
+pub async fn reopen_single_batch_and_items(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+    batch_id: Uuid,
+) -> AppResult<(u64, u64)> {
+    sqlx::query(
+        r#"
+        UPDATE auction_batches
+        SET
+            status = 'published',
+            published_at = NOW()
+        WHERE auction_id = $1 AND id = $2
+        "#,
+    )
+    .bind(auction_id)
+    .bind(batch_id)
+    .execute(&mut **tx)
+    .await?;
+
+    let items_result = sqlx::query(
+        r#"
+        UPDATE auction_items
+        SET availability_status = 'published'
+        WHERE auction_id = $1
+          AND auction_batch_id = $2
+          AND availability_status IN ('closed', 'draft')
+        "#,
+    )
+    .bind(auction_id)
+    .bind(batch_id)
+    .execute(&mut **tx)
+    .await?;
+
+    let bids_result = sqlx::query(
+        r#"
+        UPDATE bid_items bi
+        SET status = CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM bid_revisions br
+                WHERE br.bid_item_id = bi.id
+            ) THEN 'revised'
+            ELSE 'submitted'
+        END
+        FROM auction_items ai
+        WHERE ai.id = bi.auction_item_id
+          AND bi.auction_id = $1
+          AND ai.auction_batch_id = $2
+          AND bi.status = 'locked'
+        "#,
+    )
+    .bind(auction_id)
+    .bind(batch_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok((items_result.rows_affected(), bids_result.rows_affected()))
+}
+
+/// Close a single batch, mark its published items `closed`, and lock active bids on those items.
 pub async fn close_single_batch_and_items(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
     batch_id: Uuid,
-) -> AppResult<u64> {
+) -> AppResult<(u64, u64)> {
     sqlx::query(
         r#"
         UPDATE auction_batches
@@ -629,7 +867,7 @@ pub async fn close_single_batch_and_items(
         SET availability_status = 'closed'
         WHERE auction_id = $1
           AND auction_batch_id = $2
-          AND availability_status = 'published'
+          AND availability_status IN ('draft', 'published')
         "#,
     )
     .bind(auction_id)
@@ -637,14 +875,44 @@ pub async fn close_single_batch_and_items(
     .execute(&mut **tx)
     .await?;
 
-    Ok(items_result.rows_affected())
+    let bids_result = sqlx::query(
+        r#"
+        UPDATE bid_items bi
+        SET status = 'locked'
+        FROM auction_items ai
+        WHERE ai.id = bi.auction_item_id
+          AND bi.auction_id = $1
+          AND ai.auction_batch_id = $2
+          AND bi.status IN ('submitted', 'revised')
+        "#,
+    )
+    .bind(auction_id)
+    .bind(batch_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok((items_result.rows_affected(), bids_result.rows_affected()))
 }
 
 /// Close all non-closed/non-archived batches and published items belonging to `auction_id`.
+/// Returns `(total_closed_batches, closed_items, previously_published_batches)`.
 pub async fn close_all_batches_and_items(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
-) -> AppResult<(u64, u64)> {
+) -> AppResult<(u64, u64, Vec<(Uuid, String)>)> {
+    let previously_published: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"
+        SELECT id, batch_name
+        FROM auction_batches
+        WHERE auction_id = $1
+          AND status = 'published'
+        FOR UPDATE
+        "#,
+    )
+    .bind(auction_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
     let batches_result = sqlx::query(
         r#"
         UPDATE auction_batches
@@ -669,7 +937,11 @@ pub async fn close_all_batches_and_items(
     .execute(&mut **tx)
     .await?;
 
-    Ok((batches_result.rows_affected(), items_result.rows_affected()))
+    Ok((
+        batches_result.rows_affected(),
+        items_result.rows_affected(),
+        previously_published,
+    ))
 }
 
 /// Lock all submitted or revised `bid_items` when an auction closes.

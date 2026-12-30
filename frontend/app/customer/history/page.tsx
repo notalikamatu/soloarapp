@@ -622,18 +622,28 @@ function CustomerHistoryContent() {
           >
             {/* Desktop Table */}
             <div className="hidden overflow-x-auto lg:block">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[1040px] text-left text-xs">
                 <thead>
-                  <tr className="bg-secondary text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    <th className="px-3.5 py-3">Listing Id</th>
-                    <th className="px-3.5 py-3">Auction / File</th>
-                    <th className="px-3.5 py-3">Item Details</th>
-                    <th className="px-3.5 py-3 text-right">Qty</th>
-                    <th className="px-3.5 py-3 text-right">Your Offer</th>
-                    <th className="px-3.5 py-3 text-right">Awarded</th>
-                    <th className="px-3.5 py-3">Outcome</th>
-                    <th className="px-3.5 py-3">Date</th>
-                    <th className="px-3.5 py-3 text-right">Revisions</th>
+                  <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                    <th className="whitespace-nowrap px-3 py-3">Listing Id</th>
+                    <th className="whitespace-nowrap px-3 py-3">OEM</th>
+                    <th className="whitespace-nowrap px-3 py-3">SKU</th>
+                    <th className="whitespace-nowrap px-3 py-3">Description</th>
+                    <th className="whitespace-nowrap px-3 py-3">Disposition</th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">
+                      Quantity
+                    </th>
+                    <th className="whitespace-nowrap bg-primary-soft px-3 py-3 text-right text-primary">
+                      Unit_Offer_Price
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-3">Code</th>
+                    <th className="whitespace-nowrap px-3 py-3">Outcome</th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">
+                      Awarded
+                    </th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">
+                      Revisions
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -642,50 +652,64 @@ function CustomerHistoryContent() {
                       key={item.bid_item_id}
                       className={idx % 2 === 0 ? "bg-card" : "bg-muted"}
                     >
-                      <td className="whitespace-nowrap px-3.5 py-3 align-top font-mono font-semibold text-foreground">
-                        {item.source_item_id}
-                        {item.sku ? (
-                          <p className="mt-0.5 text-[11px] font-normal text-muted-foreground">
-                            {item.sku}
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
+                        <p className="font-mono font-semibold text-foreground">
+                          {item.source_item_id}
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-muted-foreground">
+                          {item.auction_title}
+                        </p>
+                        {item.original_filename ? (
+                          <p className="font-mono text-[10px] text-muted-foreground">
+                            {item.original_filename}
                           </p>
                         ) : null}
                       </td>
-                      <td className="px-3.5 py-3 align-top">
-                        <p className="font-medium text-foreground">
-                          {item.auction_title}
-                        </p>
-                        <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                          {item.original_filename ?? "—"}
-                        </p>
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
+                        {item.category ?? "—"}
                       </td>
-                      <td className="max-w-[260px] px-3.5 py-3 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top font-mono text-[11px]">
+                        {item.sku ?? "—"}
+                      </td>
+                      <td className="max-w-[240px] px-3 py-3 align-top">
                         <p className="line-clamp-2 text-foreground">
                           {item.description ?? "—"}
                         </p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          {[item.category, item.grade]
-                            .filter(Boolean)
-                            .join(" · ") || "—"}
-                        </p>
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 text-right align-top tabular-nums">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
+                        {item.grade ?? "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
                         {item.quantity}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 text-right align-top font-mono tabular-nums">
-                        <p className="font-medium text-foreground">
+                      <td className="whitespace-nowrap bg-primary-soft px-3 py-3 text-right align-top font-mono tabular-nums">
+                        <p className="font-semibold text-primary">
                           {formatUsd(item.your_unit_offer)}
                         </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {formatUsd(item.your_extended_offer)}
+                        <p className="text-[10px] text-muted-foreground">
+                          Total {formatUsd(item.your_extended_offer)}
                         </p>
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 text-right align-top font-mono tabular-nums">
+                      <td className="whitespace-nowrap px-3 py-3 align-top font-mono text-muted-foreground">
+                        N/A
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
+                        <Badge variant={outcomeBadgeVariant(item.outcome)} dot>
+                          {outcomeLabel(item.outcome)}
+                        </Badge>
+                        <p className="mt-1 text-[10px] tabular-nums text-muted-foreground">
+                          {formatRelativeTime(
+                            item.result_date ?? item.submitted_at,
+                          )}
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 text-right align-top font-mono tabular-nums">
                         {item.outcome === "won" && item.awarded_unit_price ? (
                           <>
                             <p className="font-semibold text-success">
                               {formatUsd(item.awarded_unit_price)}
                             </p>
-                            <p className="text-[11px] text-muted-foreground">
+                            <p className="text-[10px] text-muted-foreground">
                               {formatUsd(item.awarded_extended_total)}
                             </p>
                           </>
@@ -693,22 +717,7 @@ function CustomerHistoryContent() {
                           <span className="text-muted-foreground">—</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 align-top">
-                        <Badge variant={outcomeBadgeVariant(item.outcome)} dot>
-                          {outcomeLabel(item.outcome)}
-                        </Badge>
-                      </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 align-top text-muted-foreground">
-                        <p className="tabular-nums text-foreground">
-                          {formatRelativeTime(
-                            item.result_date ?? item.submitted_at,
-                          )}
-                        </p>
-                        <p className="text-[11px] tabular-nums">
-                          {formatAuctionDateCompact(item.submitted_at)}
-                        </p>
-                      </td>
-                      <td className="whitespace-nowrap px-3.5 py-3 text-right align-top">
+                      <td className="whitespace-nowrap px-3 py-3 text-right align-top">
                         {item.revision_count > 0 ? (
                           <Button
                             type="button"

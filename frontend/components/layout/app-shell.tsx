@@ -28,6 +28,7 @@ import { AnimatePresence, motion } from "motion/react";
 
 import { WessBidsLogo } from "@/components/brand/wessbids-logo";
 import type { NavItem } from "@/components/layout/nav-config";
+import { NotificationBell } from "@/components/layout/notification-bell";
 import {
   APPLE_EASE,
   APPLE_SNAPPY_SPRING,
@@ -500,6 +501,7 @@ export function AppShell({ role, items, children }: AppShellProps) {
           </div>
 
           <div className="flex items-center gap-2">
+            {!isAdmin ? <NotificationBell /> : null}
             <ThemeToggle variant="menu" />
 
             <DropdownMenu

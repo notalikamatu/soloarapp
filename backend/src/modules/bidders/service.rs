@@ -358,18 +358,36 @@ fn sale_code_of(lot: &SaleLotRow) -> String {
 async fn parse_upload(
     state: &AppState,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     filename: &str,
     bytes: &[u8],
     forced_import: Option<Uuid>,
 ) -> AppResult<ReadSheet> {
     let format = detect_and_validate_format(filename, bytes, state.storage.max_upload_bytes())?;
-    let lots = repository::list_sale_lots(&state.db, auction_id).await?;
+    let lots = repository::list_sale_lots(&state.db, auction_id, auction_batch_id).await?;
     if lots.is_empty() {
         return Err(invalid(
-            "auction_id",
+            if auction_batch_id.is_some() {
+                "auction_batch_id"
+            } else {
+                "auction_id"
+            },
             "NO_PUBLISHED_SHEETS",
-            "This auction has no published Verizon sheets yet",
+            if auction_batch_id.is_some() {
+                "The selected batch has no published Verizon sheets yet"
+            } else {
+                "This auction has no published Verizon sheets yet"
+            },
         ));
+    }
+    if let Some(forced_id) = forced_import {
+        if auction_batch_id.is_some() && !lots.iter().any(|l| l.import_id == forced_id) {
+            return Err(invalid(
+                "import_id",
+                "BATCH_MISMATCH",
+                "The selected sale does not belong to the chosen batch",
+            ));
+        }
     }
     let mapping: ColumnMapping = lots
         .iter()
@@ -420,17 +438,27 @@ fn match_bidder(names: &[(Uuid, String)], detected_name: Option<&str>) -> (Optio
 }
 
 /// Read an uploaded sheet and report what would be saved, without saving anything.
+#[allow(clippy::too_many_arguments)]
 pub async fn preview_offline_bids(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     original_filename: String,
     bytes: Vec<u8>,
     forced_import: Option<Uuid>,
 ) -> AppResult<OfflineBidPreview> {
     load_open_auction(state, admin, auction_id).await?;
     let filename = sanitize_upload_filename(&original_filename);
-    let sheet = parse_upload(state, auction_id, &filename, &bytes, forced_import).await?;
+    let sheet = parse_upload(
+        state,
+        auction_id,
+        auction_batch_id,
+        &filename,
+        &bytes,
+        forced_import,
+    )
+    .await?;
     let names = repository::list_bidder_names(&state.db).await?;
     let suggested_name =
         naming::bidder_name_from_filename(&filename, sheet.original_sale_stem.as_deref());
@@ -611,6 +639,7 @@ pub enum OfflineBidder {
 }
 
 pub struct OfflineUpload {
+    pub auction_batch_id: Option<Uuid>,
     pub filename: String,
     pub bytes: Vec<u8>,
     pub import_id: Option<Uuid>,
@@ -628,15 +657,26 @@ pub async fn upload_offline_bids(
 ) -> AppResult<OfflineBidUploadResponse> {
     load_open_auction(state, admin, auction_id).await?;
     let filename = sanitize_upload_filename(&upload.filename);
-    let sheet =
-        parse_upload(state, auction_id, &filename, &upload.bytes, upload.import_id).await?;
+    let sheet = parse_upload(
+        state,
+        auction_id,
+        upload.auction_batch_id,
+        &filename,
+        &upload.bytes,
+        upload.import_id,
+    )
+    .await?;
     let (import_id, sale_code) = match (sheet.import_id, sheet.sale_code) {
         (Some(id), Some(code)) if sheet.matched_lots > 0 => (id, code),
         _ => {
             return Err(invalid(
                 "file",
                 "NO_MATCHING_LISTINGS",
-                "None of the listings in this file belong to the selected sale",
+                if upload.auction_batch_id.is_some() {
+                    "None of the listings in this file belong to the selected batch"
+                } else {
+                    "None of the listings in this file belong to the selected sale"
+                },
             ))
         }
     };
@@ -702,6 +742,7 @@ pub async fn upload_offline_bids(
 
     let file_id = insert_results_original_file_in_tx(
         &mut tx,
+        upload.auction_batch_id,
         &filename,
         format.content_type(),
         byte_size,
@@ -743,6 +784,7 @@ pub async fn upload_offline_bids(
             ctx,
             json!({
                 "auction_id": auction_id,
+                "auction_batch_id": upload.auction_batch_id,
                 "customer_id": customer_id,
                 "bidder": bidder.label,
                 "filename": filename,
@@ -786,7 +828,7 @@ pub async fn edit_bidder_bids(
     if payload.entries.is_empty() {
         return Err(invalid("entries", "REQUIRED", "Change at least one price"));
     }
-    let lots: HashMap<Uuid, SaleLotRow> = repository::list_sale_lots(&state.db, auction_id)
+    let lots: HashMap<Uuid, SaleLotRow> = repository::list_sale_lots(&state.db, auction_id, None)
         .await?
         .into_iter()
         .filter(|l| l.import_id == import_id)
@@ -924,26 +966,29 @@ pub async fn list_sales(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<SaleDetailsResponse>> {
     bidding_repo::find_accessible_auction(&state.db, auction_id, admin)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
-    Ok(repository::list_sale_details(&state.db, auction_id)
-        .await?
-        .into_iter()
-        .map(|row| {
-            let sale_code = row
-                .sale_code
-                .unwrap_or_else(|| naming::sale_code_from_filename(&row.original_filename));
-            SaleDetailsResponse {
-                import_id: row.import_id,
-                award_date: row.award_date.or_else(|| naming::sale_date(&sale_code)),
-                sale_code,
-                original_filename: row.original_filename,
-                lot_number: row.lot_number,
-            }
-        })
-        .collect())
+    Ok(
+        repository::list_sale_details(&state.db, auction_id, auction_batch_id)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let sale_code = row
+                    .sale_code
+                    .unwrap_or_else(|| naming::sale_code_from_filename(&row.original_filename));
+                SaleDetailsResponse {
+                    import_id: row.import_id,
+                    award_date: row.award_date.or_else(|| naming::sale_date(&sale_code)),
+                    sale_code,
+                    original_filename: row.original_filename,
+                    lot_number: row.lot_number,
+                }
+            })
+            .collect(),
+    )
 }
 
 pub async fn update_sale(
@@ -954,7 +999,7 @@ pub async fn update_sale(
     import_id: Uuid,
     payload: UpdateSaleDetailsRequest,
 ) -> AppResult<Vec<SaleDetailsResponse>> {
-    if !list_sales(state, admin, auction_id)
+    if !list_sales(state, admin, auction_id, None)
         .await?
         .iter()
         .any(|s| s.import_id == import_id)
@@ -989,5 +1034,5 @@ pub async fn update_sale(
     )
     .await?;
     tx.commit().await?;
-    list_sales(state, admin, auction_id).await
+    list_sales(state, admin, auction_id, None).await
 }

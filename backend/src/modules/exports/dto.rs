@@ -45,6 +45,7 @@ pub struct ExportColumnDescriptor {
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 pub struct ExportColumnsQuery {
     pub auction_id: Uuid,
+    pub auction_batch_id: Option<Uuid>,
     pub import_id: Option<Uuid>,
     pub export_type: Option<ExportType>,
 }
@@ -61,7 +62,10 @@ pub struct AvailableExportColumnsResponse {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateExportRequest {
     pub auction_id: Uuid,
-    /// Optional Verizon bid sheet ID (`None` exports all published sheets in the auction).
+    /// Optional batch scope so full exports and winner snapshots run strictly on the chosen batch.
+    #[serde(default)]
+    pub auction_batch_id: Option<Uuid>,
+    /// Optional Verizon bid sheet ID (`None` exports all published sheets in the auction/batch).
     pub import_id: Option<Uuid>,
     /// Required when `export_type == "individual_customer"`.
     pub customer_id: Option<Uuid>,
@@ -125,6 +129,7 @@ pub struct ExportResponse {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct ListExportsQuery {
     pub auction_id: Option<Uuid>,
+    pub auction_batch_id: Option<Uuid>,
     pub export_type: Option<ExportType>,
     pub format: Option<ExportFileFormat>,
     pub page: Option<u64>,

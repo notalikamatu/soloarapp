@@ -36,6 +36,7 @@ pub struct AuctionBidSheetsResponse {
     pub auction_id: Uuid,
     pub auction_title: String,
     pub auction_status: String,
+    pub newest_batch_id: Option<Uuid>,
     pub opens_at: Option<DateTime<Utc>>,
     pub closes_at: Option<DateTime<Utc>>,
     pub bidding_open: bool,
@@ -44,6 +45,12 @@ pub struct AuctionBidSheetsResponse {
     pub total_draft_count: i64,
     pub total_submitted_count: i64,
     pub sheets: Vec<CustomerBidSheetResponse>,
+}
+
+/// Optional batch filter for auction-scoped bidding endpoints.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+pub struct AuctionBatchFilterQuery {
+    pub auction_batch_id: Option<Uuid>,
 }
 
 /// Query parameters for fetching paginated Excel-grid rows of a customer bid sheet.
@@ -65,8 +72,10 @@ pub struct BidSheetGridRowResponse {
     pub source_item_id: String,
     pub source_row_number: i32,
     pub category: Option<String>,
+    pub sku: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub code: String,
     pub quantity: i32,
     pub availability_status: String,
     /// Original Verizon columns preserved as read-only cell values.
@@ -153,6 +162,9 @@ pub struct SubmitSheetBidsRequest {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct SubmitBulkBidsRequest {
     pub auction_id: Uuid,
+    /// Optional batch scope so bulk submit only submits drafts belonging to the chosen batch.
+    #[serde(default)]
+    pub auction_batch_id: Option<Uuid>,
     /// Optional list of specific bid sheets (`import_id`s) to submit; if empty/omitted, submits all sheets with drafts.
     #[serde(default)]
     pub import_ids: Vec<Uuid>,
@@ -225,6 +237,7 @@ pub struct CustomerSubmittedFileResponse {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct MyBidsQuery {
     pub auction_id: Option<Uuid>,
+    pub auction_batch_id: Option<Uuid>,
     pub import_id: Option<Uuid>,
     pub status: Option<String>,
     pub search: Option<String>,
@@ -245,8 +258,10 @@ pub struct MyBidItemResponse {
     pub auction_item_id: Uuid,
     pub source_item_id: String,
     pub category: Option<String>,
+    pub sku: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub code: String,
     pub quantity: i32,
     pub unit_offer_price: String,
     pub line_total: String,
@@ -307,6 +322,7 @@ pub struct AdminBidSheetSummaryResponse {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AdminAuctionBidOverviewResponse {
     pub auction_id: Uuid,
+    pub auction_batch_id: Option<Uuid>,
     pub auction_title: String,
     pub auction_status: String,
     pub total_sheets: i64,
@@ -328,6 +344,7 @@ pub struct AdminAuctionBidOverviewResponse {
 /// Query parameters for admin aggregated highest-bid rows.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct AdminAggregatedBidsQuery {
+    pub auction_batch_id: Option<Uuid>,
     pub import_id: Option<Uuid>,
     pub search: Option<String>,
     pub category: Option<String>,
@@ -350,8 +367,10 @@ pub struct AdminAggregatedBidResponse {
     pub source_item_id: String,
     pub source_row_number: i32,
     pub category: Option<String>,
+    pub sku: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub code: String,
     pub quantity: i32,
     pub cells: BTreeMap<String, String>,
     pub winning_bid_item_id: Option<Uuid>,
@@ -463,6 +482,9 @@ pub struct BidderDeductionResponse {
 /// Save Global (All Aggregation) and/or Per-File invisible unit price deductions for an auction.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct UpdateAuctionDeductionsRequest {
+    /// Optional batch scope so saving per-file deductions preserves overrides on other batches.
+    #[serde(default)]
+    pub auction_batch_id: Option<Uuid>,
     /// Dollar deduction applied to all files without a per-file override (`None`/blank clears Global).
     pub global_deduction: Option<String>,
     #[serde(default)]

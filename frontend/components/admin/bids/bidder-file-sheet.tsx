@@ -254,13 +254,24 @@ function BidderFile({ file, onClose, onChanged }: BidderFileProps) {
         }
       >
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[780px] text-left text-xs">
             <thead>
-              <tr className="bg-secondary text-[11px] uppercase tracking-wider text-muted-foreground">
-                <th className="px-2.5 py-2.5">Listing Id</th>
-                <th className="px-2.5 py-2.5">Description</th>
-                <th className="px-2.5 py-2.5 text-right">Qty</th>
-                <th className="px-2.5 py-2.5 text-right">Unit Offer</th>
+              <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                <th className="whitespace-nowrap px-2.5 py-2.5">Listing Id</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">OEM</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">SKU</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">Description</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">Disposition</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 text-right">
+                  Quantity
+                </th>
+                <th className="whitespace-nowrap bg-primary-soft px-2.5 py-2.5 text-right text-primary">
+                  Unit_Offer_Price
+                </th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">Code</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5">
+                  Sales Customer
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -272,21 +283,30 @@ function BidderFile({ file, onClose, onChanged }: BidderFileProps) {
                   <td className="whitespace-nowrap px-2.5 py-2 font-mono font-semibold">
                     {row.source_item_id}
                   </td>
+                  <td className="whitespace-nowrap px-2.5 py-2">
+                    {row.cells["OEM"] || "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
+                    {row.cells["SKU"] || "—"}
+                  </td>
                   <td
-                    className="max-w-[260px] truncate px-2.5 py-2"
+                    className="max-w-[220px] truncate px-2.5 py-2"
                     title={row.cells["Description"]}
                   >
                     {row.cells["Description"] ?? "—"}
                   </td>
-                  <td className="px-2.5 py-2 text-right font-mono tabular-nums">
+                  <td className="whitespace-nowrap px-2.5 py-2">
+                    {row.cells["Disposition"] || "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums">
                     {row.quantity}
                   </td>
-                  <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono font-semibold tabular-nums text-primary">
+                  <td className="whitespace-nowrap bg-primary-soft px-2.5 py-2 text-right font-mono font-semibold tabular-nums text-primary">
                     {isEditing ? (
                       <input
                         type="text"
                         inputMode="decimal"
-                        aria-label={`Unit offer for ${row.source_item_id}`}
+                        aria-label={`Unit_Offer_Price for ${row.source_item_id}`}
                         value={
                           edits[row.auction_item_id] ??
                           row.unit_offer_price ??
@@ -305,6 +325,14 @@ function BidderFile({ file, onClose, onChanged }: BidderFileProps) {
                     ) : (
                       formatCurrency(row.unit_offer_price ?? "")
                     )}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-2 font-mono text-muted-foreground">
+                    {row.cells["Code"]?.trim() || "N/A"}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-2 font-mono">
+                    {row.unit_offer_price !== null
+                      ? (row.username ?? file.username)
+                      : "—"}
                   </td>
                 </tr>
               ))}
@@ -340,7 +368,7 @@ export function BidderFileSheet({
           ? `${file.bid_count} bids · Total ${formatCurrency(file.total_offer_value)}`
           : undefined
       }
-      className="max-w-2xl"
+      className="w-[96vw] max-w-4xl"
     >
       {file ? (
         <BidderFile

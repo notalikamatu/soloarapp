@@ -49,10 +49,12 @@ use crate::modules::exports::{
     handler as exports_handler, ExportFileFormat, ExportStatus, ExportType,
 };
 use crate::modules::imports::dto::{
-    AddColumnRequest, AddRowRequest, ColumnMappingTemplateResponse, ConfirmImportRequest,
-    ConfirmImportResponse, CreateColumnMappingTemplateRequest, ImportGridRowResponse,
-    ImportPreviewItemResponse, ImportResponse, ImportRowErrorResponse, RemoveColumnRequest,
-    RenameColumnRequest, UpdateColumnMappingRequest, UpdateRowRequest, UpdateWorksheetRequest,
+    AddColumnRequest, AddRowRequest, BulkConfirmImportItemOutcome, BulkConfirmImportsRequest,
+    BulkConfirmImportsResponse, ColumnMappingTemplateResponse, ConfirmImportRequest,
+    ConfirmImportResponse, CreateColumnMappingTemplateRequest, ExtractWorksheetsRequest,
+    ExtractWorksheetsResponse, ImportGridRowResponse, ImportPreviewItemResponse, ImportResponse,
+    ImportRowErrorResponse, RemoveColumnRequest, RenameColumnRequest, UpdateColumnMappingRequest,
+    UpdateRowRequest, UpdateWorksheetRequest,
 };
 use crate::modules::imports::{
     handler as imports_handler, ColumnMapping, ImportStatus, SpreadsheetFormat,
@@ -62,6 +64,10 @@ use crate::modules::inventory::dto::{
     InventoryItemResponse, UpdateInventoryItemRequest,
 };
 use crate::modules::inventory::{handler as inventory_handler, ItemAvailabilityStatus};
+use crate::modules::notifications::dto::{
+    MarkAllReadResponse, NotificationResponse, UnreadNotificationsSummaryResponse,
+};
+use crate::modules::notifications::handler as notifications_handler;
 use crate::modules::pricing::dto::{
     ExcludeObservationRequest, PriceObservationResponse, PriceProfileResponse,
     PriceRangeSummaryDto, PriceValidationItemResponse, PricingThresholdResponse,
@@ -142,6 +148,7 @@ use crate::shared::{
         auctions_handler::update_batch,
         auctions_handler::publish_batch,
         auctions_handler::close_batch,
+        auctions_handler::reopen_batch,
         auctions_handler::delete_batch,
         auctions_handler::get_auction_access,
         auctions_handler::update_auction_access,
@@ -165,6 +172,8 @@ use crate::shared::{
         imports_handler::download_original,
         imports_handler::export_converted,
         imports_handler::confirm_import,
+        imports_handler::bulk_confirm_imports,
+        imports_handler::extract_worksheets,
         imports_handler::list_mapping_templates,
         imports_handler::create_mapping_template,
         imports_handler::delete_mapping_template,
@@ -235,6 +244,10 @@ use crate::shared::{
         audit_handler::get_audit_summary,
         audit_handler::export_audit_logs,
         audit_handler::get_audit_log_detail,
+        notifications_handler::list_notifications,
+        notifications_handler::get_unread_summary,
+        notifications_handler::mark_read,
+        notifications_handler::mark_all_read,
     ),
     components(
         schemas(
@@ -311,6 +324,11 @@ use crate::shared::{
             UpdateRowRequest,
             ConfirmImportRequest,
             ConfirmImportResponse,
+            BulkConfirmImportsRequest,
+            BulkConfirmImportItemOutcome,
+            BulkConfirmImportsResponse,
+            ExtractWorksheetsRequest,
+            ExtractWorksheetsResponse,
             ColumnMappingTemplateResponse,
             CreateColumnMappingTemplateRequest,
             ItemAvailabilityStatus,
@@ -404,6 +422,9 @@ use crate::shared::{
             AuditCategoryCountResponse,
             AuditSummaryResponse,
             AuditLogDetailResponse,
+            NotificationResponse,
+            UnreadNotificationsSummaryResponse,
+            MarkAllReadResponse,
         )
     ),
     tags(

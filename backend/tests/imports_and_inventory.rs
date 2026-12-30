@@ -294,8 +294,10 @@ async fn import_and_inventory_endpoints_reject_unauthenticated_requests() {
 
     for (method, uri) in [
         (Method::GET, "/api/v1/imports".to_string()),
+        (Method::POST, "/api/v1/imports/bulk-confirm".to_string()),
         (Method::GET, "/api/v1/imports/mappings".to_string()),
         (Method::GET, format!("/api/v1/imports/{sample}")),
+        (Method::POST, format!("/api/v1/imports/{sample}/extract-worksheets")),
         (Method::GET, format!("/api/v1/imports/{sample}/rows")),
         (Method::GET, format!("/api/v1/imports/{sample}/errors")),
         (Method::GET, format!("/api/v1/auctions/{sample}/items")),

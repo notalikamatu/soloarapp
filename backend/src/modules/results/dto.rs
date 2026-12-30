@@ -51,10 +51,17 @@ pub struct CustomerWinnerSummaryResponse {
     pub margin_total: String,
 }
 
+/// Optional batch filter for auction-scoped results & awards endpoints.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+pub struct AuctionBatchResultsQuery {
+    pub auction_batch_id: Option<Uuid>,
+}
+
 /// Reconciliation summary returned after uploading Verizon's Won-Bids sheet.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MatchVerizonWonResponse {
     pub auction_id: Uuid,
+    pub auction_batch_id: Option<Uuid>,
     pub export_id: Option<Uuid>,
     pub uploaded_filename: String,
     pub source_file_id: Uuid,
@@ -83,6 +90,7 @@ pub struct MatchVerizonWonResponse {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct ListResultsQuery {
     pub auction_id: Option<Uuid>,
+    pub auction_batch_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub outcome_status: Option<OutcomeStatus>,
     pub search: Option<String>,
@@ -128,6 +136,7 @@ pub struct AuctionResultResponse {
 /// Query parameters for downloading auction or per-customer winners sheet.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct DownloadWinnersQuery {
+    pub auction_batch_id: Option<Uuid>,
     pub format: Option<String>,
     pub customer_id: Option<Uuid>,
     /// `"customer"` (clean restored customer price only, deduction hidden) or `"internal"` (includes Verizon cost + deduction + margin).

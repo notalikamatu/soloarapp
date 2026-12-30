@@ -20,12 +20,17 @@ import {
 } from "lucide-react";
 
 import { formatAuctionDateCompact } from "@/components/admin/auctions/auction-ui-helpers";
+import {
+  BulkPublishDialog,
+  ExtractWorksheetsDialog,
+} from "@/components/admin/imports/bulk-publish-dialogs";
 import { ColumnMappingPanel } from "@/components/admin/imports/column-mapping-panel";
 import { ImportErrorsPanel } from "@/components/admin/imports/import-errors-panel";
 import { SpreadsheetEditor } from "@/components/admin/imports/spreadsheet-editor";
 import { ApiErrorBanner } from "@/components/forms/api-error-banner";
 import { FormField } from "@/components/forms/form-field";
 import { PageHeader } from "@/components/layout/page-header";
+import { FadeIn } from "@/components/motion/motion-primitives";
 import { DataTableShell } from "@/components/tables/data-table-shell";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +54,7 @@ import type { PaginationMeta } from "@/types/api";
 import type {
   AuctionBatchRecord,
   AuctionRecord,
+  BulkConfirmImportsOutcome,
   ImportRecord,
   ImportStatus,
 } from "@/types/domain";
@@ -105,6 +111,21 @@ function AdminImportsContent() {
   const [uploadFiles, setUploadFiles] = React.useState<File[]>([]);
   const [uploadError, setUploadError] = React.useState<unknown>(null);
   const [isUploading, setIsUploading] = React.useState(false);
+  const [uploadMode, setUploadMode] = React.useState<"review" | "publish">(
+    "review",
+  );
+
+  // Multi-select & bulk publish state
+  const [selectedImportMap, setSelectedImportMap] = React.useState<
+    Record<string, ImportRecord>
+  >({});
+  const [bulkPublishOpen, setBulkPublishOpen] = React.useState(false);
+  const [bulkPublishNonce, setBulkPublishNonce] = React.useState(0);
+  const [bulkPublishOutcome, setBulkPublishOutcome] =
+    React.useState<BulkConfirmImportsOutcome | null>(null);
+  const [extractTarget, setExtractTarget] = React.useState<ImportRecord | null>(
+    null,
+  );
 
   // Quick add batch modal inside Upload panel
   const [quickBatchOpen, setQuickBatchOpen] = React.useState(false);
@@ -218,6 +239,22 @@ function AdminImportsContent() {
         setImportsList(res.data);
         setPagination(res.pagination);
         setListError(null);
+        setSelectedImportMap((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const item of res.data) {
+            if (next[item.id]) {
+              if (item.status === "PUBLISHED") {
+                delete next[item.id];
+                changed = true;
+              } else {
+                next[item.id] = item;
+                changed = true;
+              }
+            }
+          }
+          return changed ? next : prev;
+        });
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -240,14 +277,15 @@ function AdminImportsContent() {
       const res = await auctionsApi.createBatch(selectedAuctionId, {
         batch_name: quickBatchName.trim(),
       });
-      setBatches((prev) => [res.data, ...prev]);
+      setBatches([res.data]);
       setSelectedBatchId(res.data.id);
       setQuickBatchName("");
       setQuickBatchOpen(false);
+      setReloadTick((t) => t + 1);
       toast({
         variant: "success",
-        title: "Daily batch created",
-        description: `Selected "${res.data.batch_name}" for upload.`,
+        title: "New batch created",
+        description: `Selected "${res.data.batch_name}" for upload. Any previous open batch was automatically closed.`,
       });
     } catch (err) {
       toast({
@@ -260,8 +298,63 @@ function AdminImportsContent() {
     }
   }
 
-  async function handleUpload(event: React.FormEvent) {
-    event.preventDefault();
+  const selectedImports = React.useMemo(
+    () =>
+      Object.values(selectedImportMap).filter(
+        (item) => item.status !== "PUBLISHED",
+      ),
+    [selectedImportMap],
+  );
+
+  const pageUnpublishedImports = React.useMemo(
+    () => importsList.filter((item) => item.status !== "PUBLISHED"),
+    [importsList],
+  );
+
+  const allPageUnpublishedSelected =
+    pageUnpublishedImports.length > 0 &&
+    pageUnpublishedImports.every((item) => Boolean(selectedImportMap[item.id]));
+
+  const somePageUnpublishedSelected =
+    !allPageUnpublishedSelected &&
+    pageUnpublishedImports.some((item) => Boolean(selectedImportMap[item.id]));
+
+  function toggleImportSelection(record: ImportRecord, checked: boolean) {
+    if (record.status === "PUBLISHED") return;
+    setSelectedImportMap((prev) => {
+      const next = { ...prev };
+      if (checked) {
+        next[record.id] = record;
+      } else {
+        delete next[record.id];
+      }
+      return next;
+    });
+  }
+
+  function toggleAllOnPage(checked: boolean) {
+    setSelectedImportMap((prev) => {
+      const next = { ...prev };
+      for (const item of pageUnpublishedImports) {
+        if (checked) {
+          next[item.id] = item;
+        } else {
+          delete next[item.id];
+        }
+      }
+      return next;
+    });
+  }
+
+  function openBulkPublishDialog(
+    initialOutcome: BulkConfirmImportsOutcome | null = null,
+  ) {
+    setBulkPublishOutcome(initialOutcome);
+    setBulkPublishNonce((n) => n + 1);
+    setBulkPublishOpen(true);
+  }
+
+  async function executeUpload(publishImmediatelyAfterUpload: boolean) {
     setUploadError(null);
 
     if (!selectedBatchId || uploadFiles.length === 0) {
@@ -274,9 +367,10 @@ function AdminImportsContent() {
       return;
     }
 
+    setUploadMode(publishImmediatelyAfterUpload ? "publish" : "review");
     setIsUploading(true);
+    const uploaded: ImportRecord[] = [];
     try {
-      const uploaded: ImportRecord[] = [];
       for (const candidate of uploadFiles) {
         const res = await importsApi.upload({
           auction_batch_id: selectedBatchId,
@@ -286,6 +380,46 @@ function AdminImportsContent() {
       }
 
       setUploadFiles([]);
+
+      if (publishImmediatelyAfterUpload && uploaded.length > 0) {
+        const bulkRes = await importsApi.bulkConfirm({
+          import_ids: uploaded.map((item) => item.id),
+          skip_error_rows: false,
+          publish_immediately: true,
+        });
+        const outcome = bulkRes.data;
+        setReloadTick((t) => t + 1);
+
+        const failedIds = new Set(
+          outcome.results.filter((r) => !r.success).map((r) => r.import_id),
+        );
+        if (failedIds.size > 0) {
+          const failedMap: Record<string, ImportRecord> = {};
+          for (const item of uploaded) {
+            if (failedIds.has(item.id)) {
+              failedMap[item.id] = item;
+            }
+          }
+          setSelectedImportMap((prev) => ({ ...prev, ...failedMap }));
+          openBulkPublishDialog(outcome);
+        }
+
+        toast({
+          variant:
+            outcome.failed_count === 0
+              ? "success"
+              : outcome.published_count > 0
+                ? "info"
+                : "destructive",
+          title:
+            outcome.failed_count === 0
+              ? `Uploaded & published ${outcome.published_count} sheet${outcome.published_count === 1 ? "" : "s"}`
+              : `Published ${outcome.published_count} of ${outcome.total_requested} uploaded sheets`,
+          description: outcome.message,
+        });
+        return;
+      }
+
       setReloadTick((t) => t + 1);
 
       if (uploaded.length === 1) {
@@ -299,19 +433,38 @@ function AdminImportsContent() {
           description: `${first.original_filename}: ${first.total_rows} active rows (${first.valid_rows} valid, ${first.error_rows} errors).`,
         });
       } else {
-        const totalRows = uploaded.reduce((acc, item) => acc + item.total_rows, 0);
-        const totalErrors = uploaded.reduce((acc, item) => acc + item.error_rows, 0);
+        const nextSelected: Record<string, ImportRecord> = {};
+        for (const item of uploaded) {
+          nextSelected[item.id] = item;
+        }
+        setSelectedImportMap((prev) => ({ ...prev, ...nextSelected }));
+        const totalRows = uploaded.reduce(
+          (acc, item) => acc + item.total_rows,
+          0,
+        );
+        const totalErrors = uploaded.reduce(
+          (acc, item) => acc + item.error_rows,
+          0,
+        );
         toast({
           variant: "success",
-          title: `Uploaded ${uploaded.length} Verizon bid sheets`,
-          description: `${totalRows.toLocaleString()} total rows parsed (${totalErrors} error(s)). Open any sheet below to review or confirm.`,
+          title: `Uploaded ${uploaded.length} bid sheets`,
+          description: `${totalRows.toLocaleString()} rows parsed (${totalErrors} error(s)). All ${uploaded.length} sheets are selected below — click "Publish Selected" to publish at a go.`,
         });
       }
     } catch (err) {
+      if (uploaded.length > 0) {
+        setReloadTick((t) => t + 1);
+      }
       setUploadError(err);
     } finally {
       setIsUploading(false);
     }
+  }
+
+  function handleUpload(event: React.FormEvent) {
+    event.preventDefault();
+    void executeUpload(false);
   }
 
   async function handleSwitchWorksheet(sheetName: string) {
@@ -392,6 +545,12 @@ function AdminImportsContent() {
       if (activeImport?.id === deleteTarget.id) {
         setActiveImport(null);
       }
+      setSelectedImportMap((prev) => {
+        if (!prev[deleteTarget.id]) return prev;
+        const next = { ...prev };
+        delete next[deleteTarget.id];
+        return next;
+      });
       setDeleteTarget(null);
       setReloadTick((t) => t + 1);
       toast({
@@ -517,19 +676,33 @@ function AdminImportsContent() {
           </Button>
 
           <div className="flex flex-wrap items-center gap-2">
-            {activeImport.available_worksheets.length > 1 && canConfirm ? (
-              <div className="w-48">
-                <Select
-                  value={activeImport.worksheet_name ?? ""}
-                  disabled={isSwitchingSheet}
-                  options={activeImport.available_worksheets.map((ws) => ({
-                    value: ws,
-                    label: `Sheet: ${ws}`,
-                  }))}
-                  onValueChange={handleSwitchWorksheet}
-                  ariaLabel="Select workbook worksheet"
-                />
-              </div>
+            {activeImport.available_worksheets.length > 1 ? (
+              <>
+                {canConfirm ? (
+                  <div className="w-48">
+                    <Select
+                      value={activeImport.worksheet_name ?? ""}
+                      disabled={isSwitchingSheet}
+                      options={activeImport.available_worksheets.map((ws) => ({
+                        value: ws,
+                        label: `Sheet: ${ws}`,
+                      }))}
+                      onValueChange={handleSwitchWorksheet}
+                      ariaLabel="Select workbook worksheet"
+                    />
+                  </div>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<Layers className="h-3.5 w-3.5" />}
+                  onClick={() => setExtractTarget(activeImport)}
+                >
+                  Publish Multiple Sheets (
+                  {activeImport.available_worksheets.length})
+                </Button>
+              </>
             ) : null}
 
             <DropdownMenu
@@ -795,6 +968,21 @@ function AdminImportsContent() {
             />
           </div>
         </Dialog>
+
+        <ExtractWorksheetsDialog
+          key={extractTarget?.id ?? "none"}
+          target={extractTarget}
+          onClose={() => setExtractTarget(null)}
+          onCompleted={() => {
+            setReloadTick((t) => t + 1);
+            if (activeImport) {
+              importsApi
+                .get(activeImport.id)
+                .then((res) => setActiveImport(res.data))
+                .catch(() => {});
+            }
+          }}
+        />
       </div>
     );
   }
@@ -913,33 +1101,116 @@ function AdminImportsContent() {
           disabled={isUploading}
         />
 
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
             type="submit"
-            isLoading={isUploading}
+            variant="secondary"
+            isLoading={isUploading && uploadMode === "review"}
             loadingText={
               uploadFiles.length > 1
                 ? `Uploading ${uploadFiles.length} sheets…`
                 : "Parsing spreadsheet…"
             }
-            disabled={!selectedBatchId || uploadFiles.length === 0}
+            disabled={
+              isUploading || !selectedBatchId || uploadFiles.length === 0
+            }
             leftIcon={<Upload className="h-4 w-4" />}
           >
             {uploadFiles.length > 1
-              ? `Upload ${uploadFiles.length} Verizon Bid Sheets`
-              : "Upload & Open Spreadsheet Editor"}
+              ? `Upload ${uploadFiles.length} Sheets for Review`
+              : "Upload & Open Editor"}
+          </Button>
+          <Button
+            type="button"
+            isLoading={isUploading && uploadMode === "publish"}
+            loadingText={
+              uploadFiles.length > 1
+                ? `Uploading & publishing ${uploadFiles.length} sheets…`
+                : "Uploading & publishing…"
+            }
+            disabled={
+              isUploading || !selectedBatchId || uploadFiles.length === 0
+            }
+            leftIcon={<Rocket className="h-4 w-4" />}
+            onClick={() => void executeUpload(true)}
+          >
+            {uploadFiles.length > 1
+              ? `Upload & Publish ${uploadFiles.length} Sheets`
+              : "Upload & Publish"}
           </Button>
         </div>
       </form>
 
       {/* Import History */}
       <section className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-primary" />
-          <h2 className="text-base font-semibold tracking-[-0.015em]">
-            Import History &amp; Workspaces
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-primary" />
+            <h2 className="text-base font-semibold tracking-[-0.015em]">
+              Import History &amp; Workspaces
+            </h2>
+          </div>
+
+          {pageUnpublishedImports.length > 0 && !allPageUnpublishedSelected ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => toggleAllOnPage(true)}
+            >
+              Select All Unpublished ({pageUnpublishedImports.length})
+            </Button>
+          ) : null}
         </div>
+
+        {selectedImports.length > 0 ? (
+          <FadeIn className="flex flex-wrap items-center justify-between gap-3 bg-secondary p-4">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-foreground tabular-nums">
+                {selectedImports.length} file
+                {selectedImports.length === 1 ? "" : "s"} / sheet
+                {selectedImports.length === 1 ? "" : "s"} selected for
+                publishing
+              </p>
+              <p className="text-xs text-muted-foreground tabular-nums">
+                {selectedImports
+                  .reduce((sum, item) => sum + item.valid_rows, 0)
+                  .toLocaleString()}{" "}
+                valid rows ·{" "}
+                <span
+                  className={
+                    selectedImports.some((item) => item.error_rows > 0)
+                      ? "font-semibold text-destructive"
+                      : "text-success"
+                  }
+                >
+                  {selectedImports
+                    .reduce((sum, item) => sum + item.error_rows, 0)
+                    .toLocaleString()}{" "}
+                  error(s)
+                </span>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSelectedImportMap({})}
+              >
+                Clear Selection
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                leftIcon={<Rocket className="h-4 w-4" />}
+                onClick={() => openBulkPublishDialog(null)}
+              >
+                Publish Selected ({selectedImports.length})
+              </Button>
+            </div>
+          </FadeIn>
+        ) : null}
 
         {listError ? <ApiErrorBanner error={listError} /> : null}
 
@@ -993,6 +1264,16 @@ function AdminImportsContent() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="bg-muted text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <th className="w-12 px-4 py-3">
+                    {pageUnpublishedImports.length > 0 ? (
+                      <Checkbox
+                        checked={allPageUnpublishedSelected}
+                        indeterminate={somePageUnpublishedSelected}
+                        onCheckedChange={toggleAllOnPage}
+                        className="min-h-0"
+                      />
+                    ) : null}
+                  </th>
                   <th className="px-4 py-3">File &amp; Sheet</th>
                   <th className="px-4 py-3">Auction / Batch</th>
                   <th className="px-4 py-3">Status</th>
@@ -1002,192 +1283,269 @@ function AdminImportsContent() {
                 </tr>
               </thead>
               <tbody>
-                {importsList.map((record, idx) => (
-                  <tr
-                    key={record.id}
-                    className={
-                      idx % 2 === 0
-                        ? "bg-card transition-colors hover:bg-secondary"
-                        : "bg-muted transition-colors hover:bg-secondary"
-                    }
-                  >
-                    <td className="px-4 py-3.5 align-top">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveImport(record);
-                          setStudioTab("editor");
-                        }}
-                        className="block text-left"
-                      >
-                        <p className="font-semibold text-foreground hover:text-primary">
-                          {record.original_filename}
-                        </p>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                          <span className="font-mono">
-                            {record.worksheet_name ?? "Default"}
+                {importsList.map((record, idx) => {
+                  const isPublished = record.status === "PUBLISHED";
+                  const isSelected = Boolean(selectedImportMap[record.id]);
+                  return (
+                    <tr
+                      key={record.id}
+                      className={
+                        isSelected
+                          ? "bg-primary-soft transition-colors"
+                          : idx % 2 === 0
+                            ? "bg-card transition-colors hover:bg-secondary"
+                            : "bg-muted transition-colors hover:bg-secondary"
+                      }
+                    >
+                      <td className="w-12 px-4 py-3.5 align-top">
+                        {isPublished ? (
+                          <span
+                            title="Already published"
+                            className="inline-flex h-5 w-5 items-center justify-center text-success"
+                          >
+                            <CheckCircle2 className="h-4 w-4" />
                           </span>
-                          <span>· {formatBytes(record.byte_size)}</span>
-                          <span>
-                            · {record.working_headers.length} cols
-                          </span>
-                          {record.duplicate_file_warning ? (
-                            <Badge variant="warning" className="text-[10px]">
-                              Dup Checksum
-                            </Badge>
-                          ) : null}
-                        </div>
-                      </button>
-                    </td>
-                    <td className="px-4 py-3.5 align-top text-xs">
-                      <p className="font-medium text-foreground">
-                        {record.auction_title}
-                      </p>
-                      <p className="mt-0.5 text-muted-foreground">
-                        {record.batch_name}
-                      </p>
-                    </td>
-                    <td className="px-4 py-3.5 align-top">
-                      <Badge variant={importStatusVariant(record.status)} dot>
-                        {importStatusLabel(record.status)}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3.5 text-right align-top text-xs tabular-nums">
-                      <p className="font-semibold text-foreground">
-                        {record.valid_rows.toLocaleString()} /{" "}
-                        {record.total_rows.toLocaleString()}
-                      </p>
-                      {record.error_rows > 0 ? (
-                        <p className="mt-0.5 font-medium text-destructive">
-                          {record.error_rows.toLocaleString()} errors
-                        </p>
-                      ) : (
-                        <p className="mt-0.5 text-success">0 errors</p>
-                      )}
-                    </td>
-                    <td className="px-4 py-3.5 align-top text-xs tabular-nums text-muted-foreground">
-                      <p>{formatAuctionDateCompact(record.created_at)}</p>
-                      <p className="mt-0.5 truncate">
-                        {record.created_by_email ?? "Admin"}
-                      </p>
-                    </td>
-                    <td className="px-4 py-3.5 text-right align-top">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
+                        ) : (
+                          <Checkbox
+                            checked={isSelected}
+                            onCheckedChange={(checked) =>
+                              toggleImportSelection(record, checked)
+                            }
+                            className="min-h-0"
+                          />
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5 align-top">
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="sm"
                           onClick={() => {
                             setActiveImport(record);
                             setStudioTab("editor");
                           }}
+                          className="block text-left"
                         >
-                          Open Studio
-                        </Button>
-                        <DropdownMenu
-                          align="right"
-                          label="Convert & Actions"
-                          items={[
-                            ...buildConversionItems(record),
-                            ...(record.status !== "PUBLISHED"
-                              ? [
-                                  {
-                                    id: "delete",
-                                    label: "Delete Draft Import",
-                                    icon: <Trash2 className="h-4 w-4" />,
-                                    destructive: true,
-                                    dividerBefore: true,
-                                    onSelect: () => setDeleteTarget(record),
-                                  },
-                                ]
-                              : []),
-                          ]}
-                          trigger={
-                            <button
-                              type="button"
-                              aria-label={`Actions for ${record.original_filename}`}
-                              className="flex h-9 w-9 items-center justify-center bg-secondary text-foreground hover:bg-accent"
-                            >
-                              <MoreHorizontal className="h-4 w-4" />
-                            </button>
-                          }
-                        />
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          <p className="font-semibold text-foreground hover:text-primary">
+                            {record.original_filename}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span className="font-mono">
+                              {record.worksheet_name ?? "Default"}
+                            </span>
+                            <span>· {formatBytes(record.byte_size)}</span>
+                            <span>
+                              · {record.working_headers.length} cols
+                            </span>
+                            {record.available_worksheets.length > 1 ? (
+                              <Badge variant="info" className="text-[10px]">
+                                {record.available_worksheets.length} sheets
+                              </Badge>
+                            ) : null}
+                            {record.duplicate_file_warning ? (
+                              <Badge variant="warning" className="text-[10px]">
+                                Dup Checksum
+                              </Badge>
+                            ) : null}
+                          </div>
+                        </button>
+                      </td>
+                      <td className="px-4 py-3.5 align-top text-xs">
+                        <p className="font-medium text-foreground">
+                          {record.auction_title}
+                        </p>
+                        <p className="mt-0.5 text-muted-foreground">
+                          {record.batch_name}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3.5 align-top">
+                        <Badge
+                          variant={importStatusVariant(record.status)}
+                          dot
+                        >
+                          {importStatusLabel(record.status)}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3.5 text-right align-top text-xs tabular-nums">
+                        <p className="font-semibold text-foreground">
+                          {record.valid_rows.toLocaleString()} /{" "}
+                          {record.total_rows.toLocaleString()}
+                        </p>
+                        {record.error_rows > 0 ? (
+                          <p className="mt-0.5 font-medium text-destructive">
+                            {record.error_rows.toLocaleString()} errors
+                          </p>
+                        ) : (
+                          <p className="mt-0.5 text-success">0 errors</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5 align-top text-xs tabular-nums text-muted-foreground">
+                        <p>{formatAuctionDateCompact(record.created_at)}</p>
+                        <p className="mt-0.5 truncate">
+                          {record.created_by_email ?? "Admin"}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3.5 text-right align-top">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setActiveImport(record);
+                              setStudioTab("editor");
+                            }}
+                          >
+                            Open Studio
+                          </Button>
+                          <DropdownMenu
+                            align="right"
+                            label="Convert & Actions"
+                            items={[
+                              ...(record.available_worksheets.length > 1
+                                ? [
+                                    {
+                                      id: "extract-worksheets",
+                                      label: `Select & Publish Worksheets (${record.available_worksheets.length})`,
+                                      icon: <Layers className="h-4 w-4" />,
+                                      onSelect: () => setExtractTarget(record),
+                                    },
+                                  ]
+                                : []),
+                              ...buildConversionItems(record),
+                              ...(!isPublished
+                                ? [
+                                    {
+                                      id: "delete",
+                                      label: "Delete Draft Import",
+                                      icon: <Trash2 className="h-4 w-4" />,
+                                      destructive: true,
+                                      dividerBefore: true,
+                                      onSelect: () => setDeleteTarget(record),
+                                    },
+                                  ]
+                                : []),
+                            ]}
+                            trigger={
+                              <button
+                                type="button"
+                                aria-label={`Actions for ${record.original_filename}`}
+                                className="flex h-9 w-9 items-center justify-center bg-secondary text-foreground hover:bg-accent"
+                              >
+                                <MoreHorizontal className="h-4 w-4" />
+                              </button>
+                            }
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
           {/* Mobile Cards */}
           <div className="space-y-2 px-4 md:hidden">
-            {importsList.map((record) => (
-              <div key={record.id} className="space-y-3 bg-muted p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="truncate font-semibold text-foreground">
-                      {record.original_filename}
-                    </p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {record.auction_title} · {record.batch_name}
-                    </p>
+            {importsList.map((record) => {
+              const isPublished = record.status === "PUBLISHED";
+              const isSelected = Boolean(selectedImportMap[record.id]);
+              return (
+                <div
+                  key={record.id}
+                  className={
+                    isSelected
+                      ? "space-y-3 bg-primary-soft p-4"
+                      : "space-y-3 bg-muted p-4"
+                  }
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      {!isPublished ? (
+                        <Checkbox
+                          checked={isSelected}
+                          onCheckedChange={(checked) =>
+                            toggleImportSelection(record, checked)
+                          }
+                          className="min-h-0 pt-0.5"
+                        />
+                      ) : null}
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-foreground">
+                          {record.original_filename}
+                        </p>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {record.auction_title} · {record.batch_name}
+                        </p>
+                      </div>
+                    </div>
+                    <Badge variant={importStatusVariant(record.status)} dot>
+                      {importStatusLabel(record.status)}
+                    </Badge>
                   </div>
-                  <Badge variant={importStatusVariant(record.status)} dot>
-                    {importStatusLabel(record.status)}
-                  </Badge>
-                </div>
 
-                <div className="grid grid-cols-3 gap-2 bg-card p-2.5 text-center text-xs tabular-nums">
-                  <div>
-                    <p className="text-[10px] uppercase text-muted-foreground">
-                      Rows
-                    </p>
-                    <p className="mt-0.5 font-semibold">{record.total_rows}</p>
+                  <div className="grid grid-cols-3 gap-2 bg-card p-2.5 text-center text-xs tabular-nums">
+                    <div>
+                      <p className="text-[10px] uppercase text-muted-foreground">
+                        Rows
+                      </p>
+                      <p className="mt-0.5 font-semibold">
+                        {record.total_rows}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] uppercase text-muted-foreground">
+                        Valid
+                      </p>
+                      <p className="mt-0.5 font-semibold text-success">
+                        {record.valid_rows}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] uppercase text-muted-foreground">
+                        Errors
+                      </p>
+                      <p className="mt-0.5 font-semibold text-destructive">
+                        {record.error_rows}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-[10px] uppercase text-muted-foreground">
-                      Valid
-                    </p>
-                    <p className="mt-0.5 font-semibold text-success">
-                      {record.valid_rows}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] uppercase text-muted-foreground">
-                      Errors
-                    </p>
-                    <p className="mt-0.5 font-semibold text-destructive">
-                      {record.error_rows}
-                    </p>
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="flex-1"
-                    onClick={() => {
-                      setActiveImport(record);
-                      setStudioTab("editor");
-                    }}
-                  >
-                    Open Editor Studio
-                  </Button>
-                  <DropdownMenu
-                    align="right"
-                    label="Convert & Export"
-                    items={buildConversionItems(record)}
-                    trigger={
-                      <Button type="button" variant="secondary" size="sm">
-                        <Download className="h-4 w-4" />
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="flex-1"
+                      onClick={() => {
+                        setActiveImport(record);
+                        setStudioTab("editor");
+                      }}
+                    >
+                      Open Editor Studio
+                    </Button>
+                    {record.available_worksheets.length > 1 ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setExtractTarget(record)}
+                        aria-label="Select multiple worksheets"
+                      >
+                        <Layers className="h-4 w-4" />
                       </Button>
-                    }
-                  />
+                    ) : null}
+                    <DropdownMenu
+                      align="right"
+                      label="Convert & Export"
+                      items={buildConversionItems(record)}
+                      trigger={
+                        <Button type="button" variant="secondary" size="sm">
+                          <Download className="h-4 w-4" />
+                        </Button>
+                      }
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </DataTableShell>
       </section>
@@ -1197,7 +1555,7 @@ function AdminImportsContent() {
         open={quickBatchOpen}
         onOpenChange={setQuickBatchOpen}
         title="Create Daily Batch"
-        description="Add a new daily intake batch inside the selected auction so you can attach this spreadsheet."
+        description="Add a new batch inside the selected auction. Creating a new batch automatically closes any previous open batch so customers can only bid on this newest batch."
         footer={
           <>
             <Button
@@ -1279,6 +1637,41 @@ function AdminImportsContent() {
           </AlertDescription>
         </Alert>
       </Dialog>
+
+      <BulkPublishDialog
+        key={bulkPublishNonce}
+        open={bulkPublishOpen}
+        onOpenChange={(next) => {
+          setBulkPublishOpen(next);
+          if (!next) setBulkPublishOutcome(null);
+        }}
+        selectedImports={selectedImports}
+        initialOutcome={bulkPublishOutcome}
+        onCompleted={(outcome) => {
+          const publishedIds = new Set(
+            outcome.results.filter((r) => r.success).map((r) => r.import_id),
+          );
+          if (publishedIds.size > 0) {
+            setSelectedImportMap((prev) => {
+              const next = { ...prev };
+              for (const id of publishedIds) {
+                delete next[id];
+              }
+              return next;
+            });
+          }
+          setReloadTick((t) => t + 1);
+        }}
+      />
+
+      <ExtractWorksheetsDialog
+        key={extractTarget?.id ?? "none"}
+        target={extractTarget}
+        onClose={() => setExtractTarget(null)}
+        onCompleted={() => {
+          setReloadTick((t) => t + 1);
+        }}
+      />
     </div>
   );
 }

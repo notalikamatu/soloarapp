@@ -1,8 +1,14 @@
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
+
+/// Optional batch filter for listing sales inside an auction.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+pub struct ListSalesQuery {
+    pub auction_batch_id: Option<Uuid>,
+}
 
 /// A customer as the admin sees them on files and invoices.
 #[derive(Debug, Clone, Serialize, FromRow, ToSchema)]

@@ -323,6 +323,33 @@ export interface ConfirmImportOutcome {
   message: string;
 }
 
+export interface BulkConfirmImportItemOutcome {
+  import_id: string;
+  original_filename: string | null;
+  worksheet_name: string | null;
+  success: boolean;
+  imported_items: number;
+  skipped_error_rows: number;
+  batch_published: boolean;
+  message: string;
+}
+
+export interface BulkConfirmImportsOutcome {
+  total_requested: number;
+  published_count: number;
+  failed_count: number;
+  total_imported_items: number;
+  total_skipped_error_rows: number;
+  results: BulkConfirmImportItemOutcome[];
+  message: string;
+}
+
+export interface ExtractWorksheetsOutcome {
+  created_imports: ImportRecord[];
+  bulk_confirm: BulkConfirmImportsOutcome | null;
+  message: string;
+}
+
 export interface ColumnMappingTemplate {
   id: string;
   name: string;
@@ -424,6 +451,7 @@ export interface AuctionBidSheets {
   auction_id: string;
   auction_title: string;
   auction_status: AuctionStatus;
+  newest_batch_id: string | null;
   opens_at: string | null;
   closes_at: string | null;
   bidding_open: boolean;
@@ -439,8 +467,10 @@ export interface BidSheetGridRow {
   source_item_id: string;
   source_row_number: number;
   category: string | null;
+  sku: string | null;
   grade: string | null;
   description: string | null;
+  code: string;
   quantity: number;
   availability_status: ItemAvailabilityStatus;
   cells: Record<string, string>;
@@ -537,8 +567,10 @@ export interface MyBidItem {
   auction_item_id: string;
   source_item_id: string;
   category: string | null;
+  sku: string | null;
   grade: string | null;
   description: string | null;
+  code: string;
   quantity: number;
   unit_offer_price: string;
   line_total: string;
@@ -584,6 +616,7 @@ export interface AdminBidSheetSummary {
 
 export interface AdminAuctionBidOverview {
   auction_id: string;
+  auction_batch_id: string | null;
   auction_title: string;
   auction_status: AuctionStatus;
   total_sheets: number;
@@ -612,8 +645,10 @@ export interface AdminAggregatedBid {
   source_item_id: string;
   source_row_number: number;
   category: string | null;
+  sku: string | null;
   grade: string | null;
   description: string | null;
+  code: string;
   quantity: number;
   cells: Record<string, string>;
   winning_bid_item_id: string | null;
@@ -907,6 +942,7 @@ export interface CustomerWinnerSummary {
 
 export interface MatchVerizonWonResult {
   auction_id: string;
+  auction_batch_id: string | null;
   export_id: string | null;
   uploaded_filename: string;
   source_file_id: string;
@@ -1266,4 +1302,35 @@ export interface PriceObservationRecord {
   source_reference: string | null;
   is_excluded: boolean;
   exclusion_reason: string | null;
+}
+
+export type BatchNotificationEventKey = "opened" | "reopened" | "closed";
+
+export interface NotificationMetadata {
+  auction_id?: string;
+  auction_title?: string;
+  batch_id?: string;
+  batch_name?: string;
+  event?: BatchNotificationEventKey;
+  action_url?: string;
+  [key: string]: unknown;
+}
+
+export interface NotificationRecord {
+  id: string;
+  notification_type: string;
+  title: string;
+  body: string;
+  metadata: NotificationMetadata;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface UnreadNotificationsSummary {
+  unread_count: number;
+  latest_unread: NotificationRecord | null;
+}
+
+export interface MarkAllReadResult {
+  marked_count: number;
 }

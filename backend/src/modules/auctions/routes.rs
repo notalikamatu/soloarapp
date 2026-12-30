@@ -39,6 +39,10 @@ pub fn router() -> Router<AppState> {
             post(handler::close_batch),
         )
         .route(
+            "/auctions/{id}/batches/{batch_id}/reopen",
+            post(handler::reopen_batch),
+        )
+        .route(
             "/auctions/{id}/access",
             get(handler::get_auction_access).put(handler::update_auction_access),
         )

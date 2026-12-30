@@ -37,11 +37,11 @@ use super::model::{
 };
 use super::repository;
 use super::workbooks::{
-    bid_sheet_table, is_bid_sheet_column, wess_table, LotFacts, Table, WessLine, WESS_COLUMNS,
+    bid_sheet_table, is_bid_sheet_column, is_canonical_wess_header, wess_table, LotFacts, Table,
+    WessLine, WESS_COLUMNS,
 };
 
 const COMPUTED_AGGREGATED_COLUMNS: &[&str] = &[
-    "Username",
     "Customer Highest Bid",
     "Invisible Deduction",
     "Estimated Margin",
@@ -52,16 +52,75 @@ const COMPUTED_AGGREGATED_COLUMNS: &[&str] = &[
     "Source File",
 ];
 
-const COMPUTED_INDIVIDUAL_COLUMNS: &[&str] = &["Username", "Extended Total", "Bid Status"];
+const COMPUTED_INDIVIDUAL_COLUMNS: &[&str] = &["Extended Total", "Bid Status"];
 
 const COMPUTED_ALL_BIDS_COLUMNS: &[&str] = &[
-    "Username",
     "Extended Total",
     "Is Highest",
     "Bid Status",
     "Submitted At",
     "Source File",
 ];
+
+fn build_canonical_export_headers(
+    working_headers: &[String],
+    offer_col: &str,
+    extra_computed: &[&str],
+    include_source_file: bool,
+) -> Vec<String> {
+    let mut headers: Vec<String> = WESS_COLUMNS.iter().map(|c| c.to_string()).collect();
+    let mut seen: HashSet<String> = headers.iter().map(|h| h.to_ascii_lowercase()).collect();
+
+    for h in working_headers {
+        if !is_bid_sheet_column(h) || is_canonical_wess_header(h, offer_col) {
+            continue;
+        }
+        if seen.insert(h.to_ascii_lowercase()) {
+            headers.push(h.clone());
+        }
+    }
+
+    for &extra in extra_computed {
+        if !include_source_file && extra == "Source File" {
+            continue;
+        }
+        if seen.insert(extra.to_ascii_lowercase()) {
+            headers.push(extra.to_string());
+        }
+    }
+
+    headers
+}
+
+fn populate_canonical_cells(
+    cells: &mut BTreeMap<String, String>,
+    lot: &LotFacts,
+    unit_offer_price: Option<Decimal>,
+    sales_customer: Option<&str>,
+) {
+    cells.insert("Listing Id".to_string(), lot.listing_id.clone());
+    cells.insert("OEM".to_string(), lot.oem.clone());
+    cells.insert("SKU".to_string(), lot.sku.clone());
+    cells.insert("Description".to_string(), lot.description.clone());
+    cells.insert("Disposition".to_string(), lot.disposition.clone());
+    cells.insert("Quantity".to_string(), lot.quantity.to_string());
+    cells.insert(
+        "Unit_Offer_Price".to_string(),
+        unit_offer_price.map(format_money).unwrap_or_default(),
+    );
+    cells.insert(
+        "Code".to_string(),
+        if lot.code.is_empty() {
+            "N/A".to_string()
+        } else {
+            lot.code.clone()
+        },
+    );
+    cells.insert(
+        "Sales Customer".to_string(),
+        sales_customer.unwrap_or_default().to_string(),
+    );
+}
 
 fn default_export_settings() -> ExportSettingsResponse {
     ExportSettingsResponse {
@@ -70,6 +129,7 @@ fn default_export_settings() -> ExportSettingsResponse {
             "Customer Highest Bid".to_string(),
             "Invisible Deduction".to_string(),
             "Estimated Margin".to_string(),
+            "Extended Total".to_string(),
             "Bid Count".to_string(),
             "Runner-Up Price".to_string(),
             "Tie Flag".to_string(),
@@ -278,7 +338,12 @@ pub async fn list_available_export_columns(
             original_headers.push(offer_col);
         }
     } else {
-        let sheets = bidding_repo::list_admin_bid_sheet_summaries(&state.db, query.auction_id).await?;
+        let sheets = bidding_repo::list_admin_bid_sheet_summaries(
+            &state.db,
+            query.auction_id,
+            query.auction_batch_id,
+        )
+        .await?;
         for sheet in sheets {
             let mapping: ColumnMapping =
                 serde_json::from_value(sheet.column_mapping).unwrap_or_default();
@@ -316,26 +381,68 @@ pub async fn list_available_export_columns(
         ExportType::AllBidsDetail => COMPUTED_ALL_BIDS_COLUMNS,
         ExportType::WessSubmission | ExportType::VerizonSheet => &[],
     };
-    match export_type {
-        ExportType::WessSubmission => {
-            original_headers = WESS_COLUMNS.iter().map(|c| c.to_string()).collect();
+
+    let (ordered_primary, custom_extra): (Vec<String>, Vec<String>) = match export_type {
+        ExportType::WessSubmission => (
+            WESS_COLUMNS.iter().map(|c| c.to_string()).collect(),
+            Vec::new(),
+        ),
+        ExportType::VerizonSheet => (
+            original_headers
+                .into_iter()
+                .filter(|h| is_bid_sheet_column(h))
+                .collect(),
+            Vec::new(),
+        ),
+        ExportType::AggregatedHighest
+        | ExportType::IndividualCustomer
+        | ExportType::AllBidsDetail => {
+            let extra = original_headers
+                .into_iter()
+                .filter(|h| is_bid_sheet_column(h) && !is_canonical_wess_header(h, "Unit Offer Price"))
+                .collect();
+            (
+                WESS_COLUMNS.iter().map(|c| c.to_string()).collect(),
+                extra,
+            )
         }
-        ExportType::VerizonSheet => original_headers.retain(|h| is_bid_sheet_column(h)),
-        _ => {}
+    };
+
+    let mut final_seen: HashSet<String> = HashSet::new();
+    let mut columns: Vec<ExportColumnDescriptor> = Vec::new();
+    let mut verizon_preset_excluded = Vec::new();
+
+    for col in ordered_primary {
+        if !final_seen.insert(col.to_ascii_lowercase()) {
+            continue;
+        }
+        let is_added = matches!(col.as_str(), "Code" | "Sales Customer");
+        columns.push(ExportColumnDescriptor {
+            name: col.clone(),
+            source: if is_added {
+                "computed".to_string()
+            } else {
+                "verizon_original".to_string()
+            },
+            default_included_for_verizon: !is_added,
+        });
+        if is_added && export_type != ExportType::WessSubmission {
+            verizon_preset_excluded.push(col);
+        }
     }
 
-    let mut columns: Vec<ExportColumnDescriptor> = original_headers
-        .iter()
-        .map(|h| ExportColumnDescriptor {
-            name: h.clone(),
-            source: "verizon_original".to_string(),
-            default_included_for_verizon: true,
-        })
-        .collect();
+    for col in custom_extra {
+        if final_seen.insert(col.to_ascii_lowercase()) {
+            columns.push(ExportColumnDescriptor {
+                name: col,
+                source: "verizon_original".to_string(),
+                default_included_for_verizon: true,
+            });
+        }
+    }
 
-    let mut verizon_preset_excluded = Vec::new();
     for &comp in computed_list {
-        if seen.insert(comp.to_ascii_lowercase()) {
+        if final_seen.insert(comp.to_ascii_lowercase()) {
             columns.push(ExportColumnDescriptor {
                 name: comp.to_string(),
                 source: "computed".to_string(),
@@ -528,6 +635,7 @@ pub async fn create_export(
         .unwrap_or_else(|| sanitize_text(&auction.title, 40).replace(' ', "_"));
 
     let mut money_cols: HashSet<String> = HashSet::from([
+        "Unit_Offer_Price".to_string(),
         "Unit Offer Price".to_string(),
         "Customer Highest Bid".to_string(),
         "Invisible Deduction".to_string(),
@@ -546,7 +654,7 @@ pub async fn create_export(
         AuctionDeductionMap::default()
     };
 
-    let mut export_batch_id: Option<Uuid> = None;
+    let mut export_batch_id: Option<Uuid> = payload.auction_batch_id;
     let mut original_stem = auction_code.clone();
     let mut target_username: Option<String> = None;
     let mut snapshots_to_persist: Vec<HighestBidSnapshotDraft> = Vec::new();
@@ -559,20 +667,36 @@ pub async fn create_export(
 
     let sheets_payload: Vec<ExportSheetPayload> = match payload.export_type {
         ExportType::AggregatedHighest => {
+            if let Some(imp_id) = payload.import_id {
+                let meta = bidding_repo::find_bid_sheet_meta(&state.db, imp_id)
+                    .await?
+                    .filter(|m| m.auction_id == payload.auction_id)
+                    .ok_or_else(|| AppError::not_found("Bid sheet was not found"))?;
+                if payload
+                    .auction_batch_id
+                    .is_some_and(|bid| bid != meta.auction_batch_id)
+                {
+                    return Err(AppError::validation_fields(
+                        "The selected bid sheet does not belong to the chosen batch",
+                        vec![FieldError::with_code(
+                            "import_id",
+                            "BATCH_MISMATCH",
+                            "Choose a bid sheet from the selected batch",
+                        )],
+                    ));
+                }
+                export_batch_id = Some(meta.auction_batch_id);
+                original_stem = original_filename_stem(&meta.original_filename);
+            }
+
             let agg_rows = bidding_repo::fetch_all_aggregated_bids_for_export(
                 &state.db,
                 payload.auction_id,
+                export_batch_id,
                 payload.import_id,
                 include_unbid_rows,
             )
             .await?;
-
-            if let Some(imp_id) = payload.import_id {
-                if let Some(meta) = bidding_repo::find_bid_sheet_meta(&state.db, imp_id).await? {
-                    export_batch_id = Some(meta.auction_batch_id);
-                    original_stem = original_filename_stem(&meta.original_filename);
-                }
-            }
 
             // Capture ALL snapshot rows for the scope (even if unbid rows are hidden or Username is excluded!)
             let snapshot_source_rows = if include_unbid_rows {
@@ -581,6 +705,7 @@ pub async fn create_export(
                 bidding_repo::fetch_all_aggregated_bids_for_export(
                     &state.db,
                     payload.auction_id,
+                    export_batch_id,
                     payload.import_id,
                     true,
                 )
@@ -610,18 +735,13 @@ pub async fn create_export(
                     let offer_col = mapping.effective_offer_price_column().to_string();
                     money_cols.insert(offer_col.clone());
 
-                    let mut all_cols = json_value_to_string_vec(&first.working_headers);
-                    if !all_cols.iter().any(|h| h == &offer_col) {
-                        all_cols.push(offer_col.clone());
-                    }
-                    for &extra in COMPUTED_AGGREGATED_COLUMNS {
-                        if extra == "Source File" {
-                            continue;
-                        }
-                        if !all_cols.iter().any(|h| h.eq_ignore_ascii_case(extra)) {
-                            all_cols.push(extra.to_string());
-                        }
-                    }
+                    let working = json_value_to_string_vec(&first.working_headers);
+                    let all_cols = build_canonical_export_headers(
+                        &working,
+                        &offer_col,
+                        COMPUTED_AGGREGATED_COLUMNS,
+                        false,
+                    );
 
                     let filtered_cols = filter_excluded_columns(&all_cols, &excluded_columns);
                     if filtered_cols.is_empty() {
@@ -641,16 +761,22 @@ pub async fn create_export(
                     let mut out_rows = Vec::with_capacity(group_rows.len());
                     for row in group_rows {
                         let mut cells = json_value_to_cell_map(&row.raw_row_data);
+                        let lot = LotFacts::from_row(
+                            &row.source_item_id,
+                            row.quantity,
+                            &row.raw_row_data,
+                            row.category.as_deref(),
+                            row.grade.as_deref(),
+                            row.description.as_deref(),
+                        );
                         if let Some(price) = row.winning_unit_price {
                             let qty = Decimal::from(row.quantity);
                             let outcome = deduction_map.resolve(row.into(), price);
-                            cells.insert(
-                                offer_col.clone(),
-                                format_money(outcome.adjusted_unit_price),
-                            );
-                            cells.insert(
-                                "Username".to_string(),
-                                row.winning_username.clone().unwrap_or_default(),
+                            populate_canonical_cells(
+                                &mut cells,
+                                &lot,
+                                Some(outcome.adjusted_unit_price),
+                                row.winning_username.as_deref(),
                             );
                             cells.insert(
                                 "Customer Highest Bid".to_string(),
@@ -669,8 +795,7 @@ pub async fn create_export(
                                 format_money(outcome.adjusted_unit_price * qty),
                             );
                         } else {
-                            cells.insert(offer_col.clone(), String::new());
-                            cells.insert("Username".to_string(), String::new());
+                            populate_canonical_cells(&mut cells, &lot, None, None);
                             cells.insert("Customer Highest Bid".to_string(), String::new());
                             cells.insert("Invisible Deduction".to_string(), String::new());
                             cells.insert("Estimated Margin".to_string(), String::new());
@@ -721,47 +846,22 @@ pub async fn create_export(
                 sheets
             } else {
                 // Single sheet (either one specific Verizon file, or all files merged into one tab/CSV)
-                let mut all_cols: Vec<String> = Vec::new();
-                let mut seen_cols: HashSet<String> = HashSet::new();
-                let mut offer_col = "Unit Offer Price".to_string();
-
-                if let Some(first) = agg_rows.first() {
+                let (working, offer_col) = if let Some(first) = agg_rows.first() {
                     let mapping: ColumnMapping =
                         serde_json::from_value(first.column_mapping.clone()).unwrap_or_default();
-                    offer_col = mapping.effective_offer_price_column().to_string();
-                    money_cols.insert(offer_col.clone());
-                    for h in json_value_to_string_vec(&first.working_headers) {
-                        if seen_cols.insert(h.to_ascii_lowercase()) {
-                            all_cols.push(h);
-                        }
-                    }
-                }
-                if all_cols.is_empty() {
-                    for fallback in [
-                        "Listing Id",
-                        "OEM",
-                        "SKU",
-                        "Description",
-                        "Disposition",
-                        "Quantity",
-                        "Unit Offer Price",
-                    ] {
-                        if seen_cols.insert(fallback.to_ascii_lowercase()) {
-                            all_cols.push(fallback.to_string());
-                        }
-                    }
-                }
-                if seen_cols.insert(offer_col.to_ascii_lowercase()) {
-                    all_cols.push(offer_col.clone());
-                }
-                for &extra in COMPUTED_AGGREGATED_COLUMNS {
-                    if payload.import_id.is_some() && extra == "Source File" {
-                        continue;
-                    }
-                    if seen_cols.insert(extra.to_ascii_lowercase()) {
-                        all_cols.push(extra.to_string());
-                    }
-                }
+                    let offer = mapping.effective_offer_price_column().to_string();
+                    money_cols.insert(offer.clone());
+                    (json_value_to_string_vec(&first.working_headers), offer)
+                } else {
+                    (Vec::new(), "Unit_Offer_Price".to_string())
+                };
+
+                let all_cols = build_canonical_export_headers(
+                    &working,
+                    &offer_col,
+                    COMPUTED_AGGREGATED_COLUMNS,
+                    payload.import_id.is_none(),
+                );
 
                 let filtered_cols = filter_excluded_columns(&all_cols, &excluded_columns);
                 if filtered_cols.is_empty() {
@@ -778,26 +878,23 @@ pub async fn create_export(
 
                 let mut out_rows = Vec::with_capacity(agg_rows.len());
                 for row in &agg_rows {
-                    let mapping: ColumnMapping =
-                        serde_json::from_value(row.column_mapping.clone()).unwrap_or_default();
-                    let row_offer_col = mapping.effective_offer_price_column();
                     let mut cells = json_value_to_cell_map(&row.raw_row_data);
+                    let lot = LotFacts::from_row(
+                        &row.source_item_id,
+                        row.quantity,
+                        &row.raw_row_data,
+                        row.category.as_deref(),
+                        row.grade.as_deref(),
+                        row.description.as_deref(),
+                    );
                     if let Some(price) = row.winning_unit_price {
                         let qty = Decimal::from(row.quantity);
                         let outcome = deduction_map.resolve(row.into(), price);
-                        cells.insert(
-                            offer_col.clone(),
-                            format_money(outcome.adjusted_unit_price),
-                        );
-                        if row_offer_col != offer_col {
-                            cells.insert(
-                                row_offer_col.to_string(),
-                                format_money(outcome.adjusted_unit_price),
-                            );
-                        }
-                        cells.insert(
-                            "Username".to_string(),
-                            row.winning_username.clone().unwrap_or_default(),
+                        populate_canonical_cells(
+                            &mut cells,
+                            &lot,
+                            Some(outcome.adjusted_unit_price),
+                            row.winning_username.as_deref(),
                         );
                         cells.insert(
                             "Customer Highest Bid".to_string(),
@@ -816,8 +913,7 @@ pub async fn create_export(
                             format_money(outcome.adjusted_unit_price * qty),
                         );
                     } else {
-                        cells.insert(offer_col.clone(), String::new());
-                        cells.insert("Username".to_string(), String::new());
+                        populate_canonical_cells(&mut cells, &lot, None, None);
                         cells.insert("Customer Highest Bid".to_string(), String::new());
                         cells.insert("Invisible Deduction".to_string(), String::new());
                         cells.insert("Estimated Margin".to_string(), String::new());
@@ -888,6 +984,19 @@ pub async fn create_export(
                 .await?
                 .filter(|m| m.auction_id == payload.auction_id)
                 .ok_or_else(|| AppError::not_found("Bid sheet was not found"))?;
+            if payload
+                .auction_batch_id
+                .is_some_and(|bid| bid != meta.auction_batch_id)
+            {
+                return Err(AppError::validation_fields(
+                    "The selected sale does not belong to the chosen batch",
+                    vec![FieldError::with_code(
+                        "import_id",
+                        "BATCH_MISMATCH",
+                        "Choose a sale from the selected batch",
+                    )],
+                ));
+            }
             export_batch_id = Some(meta.auction_batch_id);
             let sale_code = meta.sale_code();
             original_stem = sale_code.clone();
@@ -895,6 +1004,7 @@ pub async fn create_export(
             let rows = bidding_repo::fetch_all_aggregated_bids_for_export(
                 &state.db,
                 payload.auction_id,
+                export_batch_id,
                 Some(import_id),
                 true,
             )
@@ -950,6 +1060,19 @@ pub async fn create_export(
             let meta = bidding_repo::find_bid_sheet_meta(&state.db, import_id)
                 .await?
                 .ok_or_else(|| AppError::not_found("Bid sheet was not found"))?;
+            if payload
+                .auction_batch_id
+                .is_some_and(|bid| bid != meta.auction_batch_id)
+            {
+                return Err(AppError::validation_fields(
+                    "The selected bid sheet does not belong to the chosen batch",
+                    vec![FieldError::with_code(
+                        "import_id",
+                        "BATCH_MISMATCH",
+                        "Choose a bid sheet from the selected batch",
+                    )],
+                ));
+            }
             export_batch_id = Some(meta.auction_batch_id);
             original_stem = original_filename_stem(&meta.original_filename);
 
@@ -970,15 +1093,13 @@ pub async fn create_export(
             let offer_col = mapping.effective_offer_price_column().to_string();
             money_cols.insert(offer_col.clone());
 
-            let mut all_cols = json_value_to_string_vec(&meta.working_headers);
-            if !all_cols.iter().any(|h| h == &offer_col) {
-                all_cols.push(offer_col.clone());
-            }
-            for &extra in COMPUTED_INDIVIDUAL_COLUMNS {
-                if !all_cols.iter().any(|h| h.eq_ignore_ascii_case(extra)) {
-                    all_cols.push(extra.to_string());
-                }
-            }
+            let working = json_value_to_string_vec(&meta.working_headers);
+            let all_cols = build_canonical_export_headers(
+                &working,
+                &offer_col,
+                COMPUTED_INDIVIDUAL_COLUMNS,
+                false,
+            );
 
             let filtered_cols = filter_excluded_columns(&all_cols, &excluded_columns);
             if filtered_cols.is_empty() {
@@ -996,20 +1117,24 @@ pub async fn create_export(
             let mut out_rows = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut cells = json_value_to_cell_map(&row.raw_row_data);
+                let lot = LotFacts::from_row(
+                    &row.source_item_id,
+                    row.quantity,
+                    &row.raw_row_data,
+                    None,
+                    None,
+                    None,
+                );
                 if let Some(price) = row.amount {
                     let line_val = price * Decimal::from(row.quantity);
                     highest_total_value += line_val;
                     listings_with_bids_count += 1;
-                    cells.insert(offer_col.clone(), format_money(price));
-                    cells.insert(
-                        "Username".to_string(),
-                        row.submitted_username.unwrap_or_else(|| username.clone()),
-                    );
+                    let sales_customer = row.submitted_username.as_deref().unwrap_or(&username);
+                    populate_canonical_cells(&mut cells, &lot, Some(price), Some(sales_customer));
                     cells.insert("Extended Total".to_string(), format_money(line_val));
                     cells.insert("Bid Status".to_string(), row.status.unwrap_or_default());
                 } else {
-                    cells.insert(offer_col.clone(), String::new());
-                    cells.insert("Username".to_string(), String::new());
+                    populate_canonical_cells(&mut cells, &lot, None, None);
                     cells.insert("Extended Total".to_string(), String::new());
                     cells.insert("Bid Status".to_string(), String::new());
                 }
@@ -1030,58 +1155,52 @@ pub async fn create_export(
             }]
         }
         ExportType::AllBidsDetail => {
+            if let Some(imp_id) = payload.import_id {
+                let meta = bidding_repo::find_bid_sheet_meta(&state.db, imp_id)
+                    .await?
+                    .filter(|m| m.auction_id == payload.auction_id)
+                    .ok_or_else(|| AppError::not_found("Bid sheet was not found"))?;
+                if payload
+                    .auction_batch_id
+                    .is_some_and(|bid| bid != meta.auction_batch_id)
+                {
+                    return Err(AppError::validation_fields(
+                        "The selected bid sheet does not belong to the chosen batch",
+                        vec![FieldError::with_code(
+                            "import_id",
+                            "BATCH_MISMATCH",
+                            "Choose a bid sheet from the selected batch",
+                        )],
+                    ));
+                }
+                export_batch_id = Some(meta.auction_batch_id);
+                original_stem = original_filename_stem(&meta.original_filename);
+            }
+
             let detail_rows = bidding_repo::fetch_all_bid_details_for_export(
                 &state.db,
                 payload.auction_id,
+                export_batch_id,
                 payload.import_id,
             )
             .await?;
 
-            if let Some(imp_id) = payload.import_id {
-                if let Some(meta) = bidding_repo::find_bid_sheet_meta(&state.db, imp_id).await? {
-                    export_batch_id = Some(meta.auction_batch_id);
-                    original_stem = original_filename_stem(&meta.original_filename);
-                }
-            }
-
-            let mut all_cols: Vec<String> = Vec::new();
-            let mut seen_cols: HashSet<String> = HashSet::new();
-            let mut offer_col = "Unit Offer Price".to_string();
-
-            if let Some(first) = detail_rows.first() {
+            let (working, offer_col) = if let Some(first) = detail_rows.first() {
                 let mapping: ColumnMapping =
                     serde_json::from_value(first.column_mapping.clone()).unwrap_or_default();
-                offer_col = mapping.effective_offer_price_column().to_string();
-                money_cols.insert(offer_col.clone());
-                for h in json_value_to_string_vec(&first.working_headers) {
-                    if seen_cols.insert(h.to_ascii_lowercase()) {
-                        all_cols.push(h);
-                    }
-                }
-            }
-            if all_cols.is_empty() {
-                for fallback in [
-                    "Listing Id",
-                    "OEM",
-                    "SKU",
-                    "Description",
-                    "Disposition",
-                    "Quantity",
-                    "Unit Offer Price",
-                ] {
-                    if seen_cols.insert(fallback.to_ascii_lowercase()) {
-                        all_cols.push(fallback.to_string());
-                    }
-                }
-            }
-            if seen_cols.insert(offer_col.to_ascii_lowercase()) {
-                all_cols.push(offer_col.clone());
-            }
-            for &extra in COMPUTED_ALL_BIDS_COLUMNS {
-                if seen_cols.insert(extra.to_ascii_lowercase()) {
-                    all_cols.push(extra.to_string());
-                }
-            }
+                let offer = mapping.effective_offer_price_column().to_string();
+                money_cols.insert(offer.clone());
+                (json_value_to_string_vec(&first.working_headers), offer)
+            } else {
+                (Vec::new(), "Unit_Offer_Price".to_string())
+            };
+
+            let all_cols = build_canonical_export_headers(
+                &working,
+                &offer_col,
+                COMPUTED_ALL_BIDS_COLUMNS,
+                true,
+            );
 
             let filtered_cols = filter_excluded_columns(&all_cols, &excluded_columns);
             if filtered_cols.is_empty() {
@@ -1099,12 +1218,19 @@ pub async fn create_export(
             let mut out_rows = Vec::with_capacity(detail_rows.len());
             for row in detail_rows {
                 let mut cells = json_value_to_cell_map(&row.raw_row_data);
+                let lot = LotFacts::from_row(
+                    &row.source_item_id,
+                    row.quantity,
+                    &row.raw_row_data,
+                    None,
+                    None,
+                    None,
+                );
                 let line_val = row.amount * Decimal::from(row.quantity);
                 highest_total_value += line_val;
                 listings_with_bids_count += 1;
 
-                cells.insert(offer_col.clone(), format_money(row.amount));
-                cells.insert("Username".to_string(), row.username);
+                populate_canonical_cells(&mut cells, &lot, Some(row.amount), Some(&row.username));
                 cells.insert("Extended Total".to_string(), format_money(line_val));
                 cells.insert(
                     "Is Highest".to_string(),
@@ -1259,6 +1385,7 @@ pub async fn create_export(
             )
             .metadata(json!({
                 "auction_id": payload.auction_id,
+                "auction_batch_id": export_batch_id,
                 "import_id": payload.import_id,
                 "export_type": payload.export_type.as_str(),
                 "format": format.as_str(),
@@ -1387,44 +1514,42 @@ pub async fn download_export_snapshots(
     .await?;
 
     let headers = vec![
-        "Source File".to_string(),
         "Listing Id".to_string(),
         "OEM".to_string(),
         "SKU".to_string(),
         "Description".to_string(),
         "Disposition".to_string(),
         "Quantity".to_string(),
+        "Unit_Offer_Price".to_string(),
+        "Code".to_string(),
+        "Sales Customer".to_string(),
         "Customer Highest Bid".to_string(),
         "Invisible Deduction".to_string(),
-        "Verizon Adjusted Price".to_string(),
-        "Winning Username".to_string(),
         "Customer Extended Total".to_string(),
         "Verizon Extended Total".to_string(),
         "Bid Count".to_string(),
         "Runner-Up Price".to_string(),
         "Tie Flag".to_string(),
+        "Source File".to_string(),
     ];
 
     let mut out_rows = Vec::with_capacity(rows.len());
     for snap in rows {
-        let raw = json_value_to_cell_map(&snap.row_snapshot);
+        let lot = LotFacts::from_row(
+            &snap.source_item_id,
+            snap.quantity,
+            &snap.row_snapshot,
+            None,
+            None,
+            None,
+        );
         let mut cells = BTreeMap::new();
-        cells.insert(
-            "Source File".to_string(),
-            original_filename_stem(&snap.original_filename),
+        populate_canonical_cells(
+            &mut cells,
+            &lot,
+            snap.adjusted_unit_price.or(snap.winning_unit_price),
+            snap.winning_username.as_deref(),
         );
-        cells.insert("Listing Id".to_string(), snap.source_item_id);
-        cells.insert("OEM".to_string(), raw.get("OEM").cloned().unwrap_or_default());
-        cells.insert("SKU".to_string(), raw.get("SKU").cloned().unwrap_or_default());
-        cells.insert(
-            "Description".to_string(),
-            raw.get("Description").cloned().unwrap_or_default(),
-        );
-        cells.insert(
-            "Disposition".to_string(),
-            raw.get("Disposition").cloned().unwrap_or_default(),
-        );
-        cells.insert("Quantity".to_string(), snap.quantity.to_string());
         cells.insert(
             "Customer Highest Bid".to_string(),
             snap.winning_unit_price.map(format_money).unwrap_or_default(),
@@ -1432,17 +1557,6 @@ pub async fn download_export_snapshots(
         cells.insert(
             "Invisible Deduction".to_string(),
             format_money(snap.deduction_amount),
-        );
-        cells.insert(
-            "Verizon Adjusted Price".to_string(),
-            snap.adjusted_unit_price
-                .or(snap.winning_unit_price)
-                .map(format_money)
-                .unwrap_or_default(),
-        );
-        cells.insert(
-            "Winning Username".to_string(),
-            snap.winning_username.unwrap_or_default(),
         );
         cells.insert(
             "Customer Extended Total".to_string(),
@@ -1464,6 +1578,10 @@ pub async fn download_export_snapshots(
             "Tie Flag".to_string(),
             if snap.has_tie { "YES" } else { "" }.to_string(),
         );
+        cells.insert(
+            "Source File".to_string(),
+            original_filename_stem(&snap.original_filename),
+        );
         out_rows.push(cells);
     }
 
@@ -1481,9 +1599,9 @@ pub async fn download_export_snapshots(
         headers: headers.clone(),
         rows: out_rows.clone(),
         money_columns: HashSet::from([
+            "Unit_Offer_Price".to_string(),
             "Customer Highest Bid".to_string(),
             "Invisible Deduction".to_string(),
-            "Verizon Adjusted Price".to_string(),
             "Customer Extended Total".to_string(),
             "Verizon Extended Total".to_string(),
             "Runner-Up Price".to_string(),

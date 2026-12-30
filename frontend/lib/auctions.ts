@@ -164,6 +164,11 @@ export const auctionsApi = {
       `/auctions/${auctionId}/batches/${batchId}/close`,
     ),
 
+  reopenBatch: (auctionId: string, batchId: string) =>
+    api.post<ApiResponse<AuctionBatchRecord>>(
+      `/auctions/${auctionId}/batches/${batchId}/reopen`,
+    ),
+
   deleteBatch: (auctionId: string, batchId: string) =>
     api.delete<void>(`/auctions/${auctionId}/batches/${batchId}`),
 

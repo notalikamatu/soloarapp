@@ -39,6 +39,7 @@ export interface BidSheetRowsQuery extends PaginationQuery {
 
 export interface MyBidsQuery extends PaginationQuery {
   auction_id?: string;
+  auction_batch_id?: string;
   import_id?: string;
   status?: string;
   search?: string;
@@ -47,6 +48,7 @@ export interface MyBidsQuery extends PaginationQuery {
 export type AdminAggregatedFilter = "all" | "with_bids" | "unbid" | "ties_only";
 
 export interface AdminAggregatedBidsQuery extends PaginationQuery {
+  auction_batch_id?: string;
   import_id?: string;
   search?: string;
   category?: string;
@@ -56,10 +58,18 @@ export interface AdminAggregatedBidsQuery extends PaginationQuery {
 
 export const biddingApi = {
   // Customer Verizon Excel-sheet bidding
-  listAuctionBidSheets: (auctionId: string, signal?: AbortSignal) =>
+  listAuctionBidSheets: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<AuctionBidSheets>>(
       `/auctions/${auctionId}/bid-sheets`,
-      { signal, cache: "no-store" },
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+        signal,
+        cache: "no-store",
+      },
     ),
 
   listBidSheetRows: (
@@ -122,6 +132,7 @@ export const biddingApi = {
 
   submitBulk: (payload: {
     auction_id: string;
+    auction_batch_id?: string;
     import_ids?: string[];
     entries?: { auction_item_id: string; unit_offer_price: string }[];
     idempotency_key?: string;
@@ -132,9 +143,16 @@ export const biddingApi = {
   withdrawBidItem: (bidItemId: string) =>
     api.delete<ApiResponse<{ message: string }>>(`/bids/items/${bidItemId}`),
 
-  listMyFiles: (auctionId?: string, signal?: AbortSignal) =>
+  listMyFiles: (
+    auctionId?: string,
+    signal?: AbortSignal,
+    auctionBatchId?: string,
+  ) =>
     api.get<ApiResponse<CustomerSubmittedFile[]>>("/bids/my-files", {
-      query: { auction_id: auctionId || undefined },
+      query: {
+        auction_id: auctionId || undefined,
+        auction_batch_id: auctionBatchId || undefined,
+      },
       signal,
       cache: "no-store",
     }),
@@ -160,6 +178,7 @@ export const biddingApi = {
         page: query.page,
         per_page: query.per_page ?? 50,
         auction_id: query.auction_id || undefined,
+        auction_batch_id: query.auction_batch_id || undefined,
         import_id: query.import_id || undefined,
         status: query.status || undefined,
         search: query.search?.trim() || undefined,
@@ -175,10 +194,18 @@ export const biddingApi = {
     }),
 
   // Admin aggregation, tie review & individual customer bid files
-  getAdminBidOverview: (auctionId: string, signal?: AbortSignal) =>
+  getAdminBidOverview: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<AdminAuctionBidOverview>>(
       `/admin/auctions/${auctionId}/bid-overview`,
-      { signal, cache: "no-store" },
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+        signal,
+        cache: "no-store",
+      },
     ),
 
   listAdminAggregatedBids: (
@@ -192,6 +219,7 @@ export const biddingApi = {
         query: {
           page: query.page,
           per_page: query.per_page ?? 100,
+          auction_batch_id: query.auction_batch_id || undefined,
           import_id: query.import_id || undefined,
           search: query.search?.trim() || undefined,
           category: query.category || undefined,
@@ -263,15 +291,24 @@ export const biddingApi = {
       { unit_price: unitPrice },
     ),
 
-  getAuctionDeductions: (auctionId: string, signal?: AbortSignal) =>
+  getAuctionDeductions: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<AuctionDeductions>>(
       `/admin/auctions/${auctionId}/deductions`,
-      { signal, cache: "no-store" },
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+        signal,
+        cache: "no-store",
+      },
     ),
 
   updateAuctionDeductions: (
     auctionId: string,
     payload: {
+      auction_batch_id?: string;
       global_deduction: string | null;
       file_deductions: { import_id: string; deduction_amount: string | null }[];
       customer_deductions?: {
@@ -287,8 +324,11 @@ export const biddingApi = {
       payload,
     ),
 
-  clearAuctionDeductions: (auctionId: string) =>
+  clearAuctionDeductions: (auctionId: string, auctionBatchId?: string) =>
     api.delete<ApiResponse<AuctionDeductions>>(
       `/admin/auctions/${auctionId}/deductions`,
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+      },
     ),
 };

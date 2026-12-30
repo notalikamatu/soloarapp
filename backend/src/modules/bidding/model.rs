@@ -159,6 +159,7 @@ pub struct TargetAuctionItemRow {
 pub struct PendingDraftRow {
     pub id: Uuid,
     pub auction_id: Uuid,
+    pub auction_batch_id: Uuid,
     pub import_id: Uuid,
     pub auction_item_id: Uuid,
     pub source_item_id: String,
@@ -208,6 +209,7 @@ pub struct MyBidItemHistoryRow {
     pub category: Option<String>,
     pub grade: Option<String>,
     pub description: Option<String>,
+    pub raw_row_data: Value,
     pub quantity: i32,
     pub amount: Decimal,
     pub status: String,

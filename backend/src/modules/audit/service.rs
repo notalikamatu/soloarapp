@@ -64,6 +64,7 @@ pub mod actions {
     pub const BATCH_DELETED: &str = "batch.deleted";
     pub const BATCH_PUBLISHED: &str = "batch.published";
     pub const BATCH_CLOSED: &str = "batch.closed";
+    pub const BATCH_REOPENED: &str = "batch.reopened";
 
     pub const IMPORT_UPLOADED: &str = "import.uploaded";
     pub const IMPORT_EDITED: &str = "import.edited";
@@ -151,6 +152,7 @@ pub mod actions {
         BATCH_DELETED,
         BATCH_PUBLISHED,
         BATCH_CLOSED,
+        BATCH_REOPENED,
         IMPORT_UPLOADED,
         IMPORT_EDITED,
         IMPORT_MAPPING_UPDATED,

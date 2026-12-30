@@ -5,9 +5,11 @@ import type {
   PaginationQuery,
 } from "@/types/api";
 import type {
+  BulkConfirmImportsOutcome,
   ColumnMapping,
   ColumnMappingTemplate,
   ConfirmImportOutcome,
+  ExtractWorksheetsOutcome,
   ImportGridRow,
   ImportPreviewItem,
   ImportRecord,
@@ -221,6 +223,31 @@ export const importsApi = {
   ) =>
     api.post<ApiResponse<ConfirmImportOutcome>>(
       `/imports/${id}/confirm`,
+      payload,
+    ),
+
+  bulkConfirm: (payload: {
+    import_ids: string[];
+    skip_error_rows?: boolean;
+    publish_immediately?: boolean;
+  }) =>
+    api.post<ApiResponse<BulkConfirmImportsOutcome>>(
+      "/imports/bulk-confirm",
+      payload,
+    ),
+
+  extractWorksheets: (
+    id: string,
+    payload: {
+      worksheet_names: string[];
+      include_current_worksheet?: boolean;
+      confirm_immediately?: boolean;
+      skip_error_rows?: boolean;
+      publish_immediately?: boolean;
+    },
+  ) =>
+    api.post<ApiResponse<ExtractWorksheetsOutcome>>(
+      `/imports/${id}/extract-worksheets`,
       payload,
     ),
 

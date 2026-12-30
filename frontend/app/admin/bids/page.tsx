@@ -7,8 +7,11 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  Lock,
   RefreshCw,
+  Rocket,
   Search,
+  Unlock,
   Upload,
   Users,
 } from "lucide-react";
@@ -31,6 +34,8 @@ import { PageSkeleton } from "@/components/ui/page-skeleton";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs } from "@/components/ui/tabs";
+import { useToast } from "@/components/ui/toast";
+import { getErrorMessage } from "@/lib/api";
 import { auctionsApi } from "@/lib/auctions";
 import {
   biddingApi,
@@ -40,6 +45,7 @@ import type { PaginationMeta } from "@/types/api";
 import type {
   AdminAggregatedBid,
   AdminAuctionBidOverview,
+  AuctionBatchRecord,
   AuctionRecord,
   CustomerSubmittedFile,
   DeductionScope,
@@ -66,14 +72,37 @@ const DEDUCTION_TAGS: Partial<Record<DeductionScope, string>> = {
   global: "All",
 };
 
+function readCell(
+  cells: Record<string, string> | undefined,
+  targetKey: string,
+): string | null {
+  if (!cells) return null;
+  const direct = cells[targetKey];
+  if (direct && direct.trim()) return direct.trim();
+  const lowered = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(cells)) {
+    if (k.trim().toLowerCase() === lowered && v && v.trim()) {
+      return v.trim();
+    }
+  }
+  return null;
+}
+
 function AdminBidsConsole() {
+  const { toast } = useToast();
   const searchParams = useSearchParams();
   const initialAuctionId = searchParams.get("auction_id") ?? "";
+  const initialBatchId = searchParams.get("batch_id") ?? "";
 
   const [auctions, setAuctions] = React.useState<AuctionRecord[]>([]);
   const [selectedAuctionId, setSelectedAuctionId] =
     React.useState(initialAuctionId);
   const [isLoadingAuctions, setIsLoadingAuctions] = React.useState(true);
+
+  const [batches, setBatches] = React.useState<AuctionBatchRecord[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = React.useState(initialBatchId);
+  const [batchesResolvedAuctionId, setBatchesResolvedAuctionId] =
+    React.useState("");
 
   const [overview, setOverview] =
     React.useState<AdminAuctionBidOverview | null>(null);
@@ -98,17 +127,36 @@ function AdminBidsConsole() {
   const [aggError, setAggError] = React.useState<unknown>(null);
   const [aggResolvedKey, setAggResolvedKey] = React.useState("");
 
-  const overviewRequestKey = selectedAuctionId
-    ? `${selectedAuctionId}:${reloadTick}`
+  const batchesReady =
+    Boolean(selectedAuctionId) &&
+    batchesResolvedAuctionId === selectedAuctionId;
+  const isLoadingBatches = Boolean(selectedAuctionId) && !batchesReady;
+  const selectedBatch = React.useMemo(
+    () => batches.find((b) => b.id === selectedBatchId) ?? null,
+    [batches, selectedBatchId],
+  );
+  const selectedAuction = React.useMemo(
+    () => auctions.find((a) => a.id === selectedAuctionId) ?? null,
+    [auctions, selectedAuctionId],
+  );
+  const [isUpdatingBatchStatus, setIsUpdatingBatchStatus] =
+    React.useState(false);
+  const hasScopedBatch = batchesReady && Boolean(selectedBatchId);
+
+  const overviewRequestKey = hasScopedBatch
+    ? `${selectedAuctionId}:${selectedBatchId}:${reloadTick}`
     : "";
   const isLoadingOverview =
-    Boolean(overviewRequestKey) && overviewResolvedKey !== overviewRequestKey;
+    isLoadingBatches ||
+    (Boolean(overviewRequestKey) &&
+      overviewResolvedKey !== overviewRequestKey);
 
-  const aggRequestKey = selectedAuctionId
-    ? `${selectedAuctionId}:${selectedImportId}:${debouncedSearch}:${aggFilter}:${page}:${reloadTick}`
+  const aggRequestKey = hasScopedBatch
+    ? `${selectedAuctionId}:${selectedBatchId}:${selectedImportId}:${debouncedSearch}:${aggFilter}:${page}:${reloadTick}`
     : "";
   const isLoadingAgg =
-    Boolean(aggRequestKey) && aggResolvedKey !== aggRequestKey;
+    isLoadingBatches ||
+    (Boolean(aggRequestKey) && aggResolvedKey !== aggRequestKey);
 
   // Competing bids & tie-breaker drawer
   const [inspectItem, setInspectItem] =
@@ -122,6 +170,46 @@ function AdminBidsConsole() {
     React.useState<CustomerSubmittedFile | null>(null);
 
   const reload = React.useCallback(() => setReloadTick((t) => t + 1), []);
+
+  async function handleBatchStatusAction(
+    action: "publish" | "close" | "reopen",
+  ) {
+    if (!selectedAuctionId || !selectedBatch) return;
+    setIsUpdatingBatchStatus(true);
+    try {
+      if (action === "publish") {
+        await auctionsApi.publishBatch(selectedAuctionId, selectedBatch.id);
+        toast({
+          variant: "success",
+          title: "Batch opened for bidding",
+          description: `"${selectedBatch.batch_name}" is now live and authorized customers have been notified.`,
+        });
+      } else if (action === "close") {
+        await auctionsApi.closeBatch(selectedAuctionId, selectedBatch.id);
+        toast({
+          variant: "info",
+          title: "Batch closed",
+          description: `"${selectedBatch.batch_name}" is closed, bids are locked, and customers have been notified.`,
+        });
+      } else {
+        await auctionsApi.reopenBatch(selectedAuctionId, selectedBatch.id);
+        toast({
+          variant: "success",
+          title: "Batch reopened for bidding",
+          description: `"${selectedBatch.batch_name}" is open again, bids are unlocked, and authorized customers have been notified.`,
+        });
+      }
+      reload();
+    } catch (err) {
+      toast({
+        variant: "destructive",
+        title: "Could not update batch status",
+        description: getErrorMessage(err),
+      });
+    } finally {
+      setIsUpdatingBatchStatus(false);
+    }
+  }
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -154,13 +242,50 @@ function AdminBidsConsole() {
     return () => controller.abort();
   }, []);
 
-  // Load auction bid overview (sheets + customer files + KPIs)
+  // Load batches for the selected auction
   React.useEffect(() => {
-    if (!selectedAuctionId || !overviewRequestKey) return;
+    if (!selectedAuctionId) return;
+    const controller = new AbortController();
+    const auctionId = selectedAuctionId;
+    auctionsApi
+      .listBatches(auctionId, controller.signal)
+      .then((res) => {
+        setBatches(res.data);
+        setSelectedBatchId((prev) => {
+          if (prev && res.data.some((b) => b.id === prev)) return prev;
+          return (
+            res.data.find((b) => b.status === "published")?.id ??
+            res.data.find((b) => b.status === "closed")?.id ??
+            res.data[0]?.id ??
+            ""
+          );
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBatches([]);
+          setSelectedBatchId("");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBatchesResolvedAuctionId(auctionId);
+        }
+      });
+    return () => controller.abort();
+  }, [selectedAuctionId, reloadTick]);
+
+  // Load auction bid overview (sheets + customer files + KPIs) strictly for chosen batch
+  React.useEffect(() => {
+    if (!selectedAuctionId || !selectedBatchId || !overviewRequestKey) return;
     const controller = new AbortController();
     const requestKey = overviewRequestKey;
     biddingApi
-      .getAdminBidOverview(selectedAuctionId, controller.signal)
+      .getAdminBidOverview(
+        selectedAuctionId,
+        selectedBatchId,
+        controller.signal,
+      )
       .then((res) => {
         setOverviewError(null);
         setOverview(res.data);
@@ -174,17 +299,18 @@ function AdminBidsConsole() {
         if (!controller.signal.aborted) setOverviewResolvedKey(requestKey);
       });
     return () => controller.abort();
-  }, [selectedAuctionId, overviewRequestKey]);
+  }, [selectedAuctionId, selectedBatchId, overviewRequestKey]);
 
-  // Load aggregated highest bids
+  // Load aggregated highest bids strictly for chosen batch
   React.useEffect(() => {
-    if (!selectedAuctionId || !aggRequestKey) return;
+    if (!selectedAuctionId || !selectedBatchId || !aggRequestKey) return;
     const controller = new AbortController();
     const requestKey = aggRequestKey;
     biddingApi
       .listAdminAggregatedBids(
         selectedAuctionId,
         {
+          auction_batch_id: selectedBatchId,
           import_id: selectedImportId || undefined,
           search: debouncedSearch || undefined,
           filter: aggFilter,
@@ -209,6 +335,7 @@ function AdminBidsConsole() {
     return () => controller.abort();
   }, [
     selectedAuctionId,
+    selectedBatchId,
     selectedImportId,
     debouncedSearch,
     aggFilter,
@@ -252,6 +379,45 @@ function AdminBidsConsole() {
         description="Inspect the highest Unit Offer Price per Listing Id across all Verizon sheets, resolve tied highest offers, and review or download every individual customer's bid file."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {selectedBatch?.status === "published" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                isLoading={isUpdatingBatchStatus}
+                leftIcon={<Lock className="h-4 w-4" />}
+                onClick={() => handleBatchStatusAction("close")}
+              >
+                Close Batch
+              </Button>
+            ) : null}
+            {selectedBatch?.status === "closed" &&
+            selectedAuction?.status === "published" ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                isLoading={isUpdatingBatchStatus}
+                leftIcon={<Unlock className="h-4 w-4" />}
+                onClick={() => handleBatchStatusAction("reopen")}
+              >
+                Reopen Batch
+              </Button>
+            ) : null}
+            {(selectedBatch?.status === "draft" ||
+              selectedBatch?.status === "ready_for_review") &&
+            selectedAuction?.status === "published" ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                isLoading={isUpdatingBatchStatus}
+                leftIcon={<Rocket className="h-4 w-4" />}
+                onClick={() => handleBatchStatusAction("publish")}
+              >
+                Open Batch
+              </Button>
+            ) : null}
             {selectedAuctionId ? (
               <Button
                 type="button"
@@ -267,7 +433,7 @@ function AdminBidsConsole() {
             ) : null}
             {selectedAuctionId ? (
               <Link
-                href={`/admin/exports?auction_id=${selectedAuctionId}${selectedImportId ? `&import_id=${selectedImportId}` : ""}`}
+                href={`/admin/exports?auction_id=${selectedAuctionId}${selectedBatchId ? `&batch_id=${selectedBatchId}` : ""}${selectedImportId ? `&import_id=${selectedImportId}` : ""}`}
               >
                 <Button size="sm" leftIcon={<Download className="h-4 w-4" />}>
                   Export Studio
@@ -287,9 +453,9 @@ function AdminBidsConsole() {
         }
       />
 
-      {/* Auction Selector + Overview KPIs */}
+      {/* Auction + Batch Selector + Overview KPIs */}
       <div className="space-y-4 bg-muted p-4 sm:p-5">
-        <div className="max-w-lg">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <FormField id="admin-bids-auction" label="Selected Auction">
             <Select
               id="admin-bids-auction"
@@ -302,10 +468,46 @@ function AdminBidsConsole() {
               }))}
               onValueChange={(next) => {
                 if (next === selectedAuctionId) return;
+                setBatches([]);
+                setSelectedBatchId("");
                 setOverview(null);
                 setAggRows([]);
                 setAggPagination(undefined);
                 setSelectedAuctionId(next);
+                setSelectedImportId("");
+                setCustomerFileSheetFilter("");
+                setPage(1);
+              }}
+            />
+          </FormField>
+
+          <FormField
+            id="admin-bids-batch"
+            label="Selected Batch"
+            hint="All bids, aggregation, commission, and offline uploads run strictly inside this batch."
+          >
+            <Select
+              id="admin-bids-batch"
+              value={selectedBatchId}
+              disabled={!selectedAuctionId || isLoadingBatches || batches.length === 0}
+              placeholder={
+                isLoadingBatches
+                  ? "Loading batches…"
+                  : batches.length === 0
+                    ? "No batches in this auction"
+                    : "Choose a batch…"
+              }
+              options={batches.map((b) => ({
+                value: b.id,
+                label: b.batch_name,
+                description: `${b.status.toUpperCase()} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+              }))}
+              onValueChange={(next) => {
+                if (next === selectedBatchId) return;
+                setOverview(null);
+                setAggRows([]);
+                setAggPagination(undefined);
+                setSelectedBatchId(next);
                 setSelectedImportId("");
                 setCustomerFileSheetFilter("");
                 setPage(1);
@@ -426,6 +628,7 @@ function AdminBidsConsole() {
           {overview && overview.sheets.length > 0 ? (
             <CommissionPanel
               auctionId={overview.auction_id}
+              auctionBatchId={selectedBatchId || undefined}
               reloadTick={reloadTick}
               skippedCount={overview.deduction_skipped_count}
               onSaved={reload}
@@ -502,7 +705,7 @@ function AdminBidsConsole() {
                   sanitizer="search"
                   clearable
                   leftAddon={<Search className="h-3.5 w-3.5" />}
-                  placeholder="Search Listing Id, Description, Winning Username…"
+                  placeholder="Search Listing Id, Description, Sales Customer…"
                   onValueChange={setSearchInput}
                 />
               </div>
@@ -525,7 +728,7 @@ function AdminBidsConsole() {
 
             {selectedAuctionId ? (
               <Link
-                href={`/admin/exports?auction_id=${selectedAuctionId}${selectedImportId ? `&import_id=${selectedImportId}` : ""}`}
+                href={`/admin/exports?auction_id=${selectedAuctionId}${selectedBatchId ? `&batch_id=${selectedBatchId}` : ""}${selectedImportId ? `&import_id=${selectedImportId}` : ""}`}
               >
                 <Button
                   type="button"
@@ -548,126 +751,139 @@ function AdminBidsConsole() {
             emptyTitle="No aggregated listings match this filter"
             emptyDescription="Publish Verizon bid sheets and wait for customer offers, or clear your current filters."
           >
-            <table className="w-full min-w-[1140px] text-left text-xs">
+            <table className="w-full min-w-[1040px] text-left text-xs">
               <thead>
-                <tr className="bg-secondary text-[11px] uppercase tracking-wider text-muted-foreground">
-                  <th className="px-3 py-3">File</th>
-                  <th className="px-3 py-3">Listing Id</th>
-                  <th className="px-3 py-3">OEM</th>
-                  <th className="px-3 py-3">SKU</th>
-                  <th className="px-3 py-3">Description</th>
-                  <th className="px-3 py-3">Disp.</th>
-                  <th className="px-3 py-3 text-right">Qty</th>
-                  <th className="px-3 py-3 text-right">Customer Bid</th>
-                  <th className="px-3 py-3 text-right">Commission</th>
-                  <th className="bg-primary-soft px-3 py-3 text-right text-primary">
-                    Verizon Unit Offer
+                <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                  <th className="whitespace-nowrap px-3 py-3">Listing Id</th>
+                  <th className="whitespace-nowrap px-3 py-3">OEM</th>
+                  <th className="whitespace-nowrap px-3 py-3">SKU</th>
+                  <th className="whitespace-nowrap px-3 py-3">Description</th>
+                  <th className="whitespace-nowrap px-3 py-3">Disposition</th>
+                  <th className="whitespace-nowrap px-3 py-3 text-right">
+                    Quantity
                   </th>
-                  <th className="px-3 py-3">Winning Username</th>
-                  <th className="px-3 py-3 text-right">Verizon Total</th>
-                  <th className="px-3 py-3 text-right">Bids</th>
-                  <th className="px-3 py-3 text-right">Runner-Up</th>
+                  <th className="whitespace-nowrap bg-primary-soft px-3 py-3 text-right text-primary">
+                    Unit_Offer_Price
+                  </th>
+                  <th className="whitespace-nowrap px-3 py-3">Code</th>
+                  <th className="whitespace-nowrap px-3 py-3">
+                    Sales Customer
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {aggRows.map((row, idx) => (
-                  <tr
-                    key={row.auction_item_id}
-                    onClick={() => {
-                      if (row.bid_count > 0) {
-                        setInspectItem(row);
-                      }
-                    }}
-                    className={`${idx % 2 === 0 ? "bg-card" : "bg-muted"} ${row.bid_count > 0
-                        ? "cursor-pointer hover:bg-accent"
-                        : ""
+                {aggRows.map((row, idx) => {
+                  const oem = row.category ?? readCell(row.cells, "OEM");
+                  const sku = row.sku ?? readCell(row.cells, "SKU");
+                  const desc =
+                    row.description ?? readCell(row.cells, "Description");
+                  const disp =
+                    row.grade ?? readCell(row.cells, "Disposition");
+                  const codeVal =
+                    row.code || readCell(row.cells, "Code") || "N/A";
+                  const hasDeduction =
+                    Number.parseFloat(row.deduction_amount) > 0;
+
+                  return (
+                    <tr
+                      key={row.auction_item_id}
+                      onClick={() => {
+                        if (row.bid_count > 0) {
+                          setInspectItem(row);
+                        }
+                      }}
+                      className={`${idx % 2 === 0 ? "bg-card" : "bg-muted"} ${
+                        row.bid_count > 0 ? "cursor-pointer hover:bg-accent" : ""
                       }`}
-                  >
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
-                      {row.original_stem}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-foreground">
-                      {row.source_item_id}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5">
-                      {row.cells["OEM"] ?? row.category ?? "—"}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
-                      {row.cells["SKU"] ?? "—"}
-                    </td>
-                    <td
-                      className="max-w-[200px] truncate px-3 py-2.5"
-                      title={row.description ?? ""}
                     >
-                      {row.cells["Description"] ?? row.description ?? "—"}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5">
-                      {row.cells["Disposition"] ?? row.grade ?? "—"}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                      {row.quantity}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
-                      {formatUsd(row.winning_unit_price)}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">
-                      {row.deduction_skipped ? (
-                        <Badge variant="warning">Skipped</Badge>
-                      ) : Number.parseFloat(row.deduction_amount) > 0 ? (
-                        <div className="inline-flex items-center gap-1">
-                          <span className="text-success">
-                            -{formatUsd(row.deduction_amount)}
-                          </span>
-                          <span className="bg-secondary px-1 py-0.5 text-[9px] uppercase text-muted-foreground">
-                            {DEDUCTION_TAGS[row.deduction_scope]}
-                          </span>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <p className="font-mono font-semibold text-foreground">
+                          {row.source_item_id}
+                        </p>
+                        {selectedImportId === "" ? (
+                          <p className="font-mono text-[10px] text-muted-foreground">
+                            {row.original_stem}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        {oem ?? "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                        {sku ?? "—"}
+                      </td>
+                      <td
+                        className="max-w-[260px] truncate px-3 py-2.5"
+                        title={desc ?? ""}
+                      >
+                        {desc ?? "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        {disp ?? "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">
+                        {row.quantity}
+                      </td>
+                      <td className="whitespace-nowrap bg-primary-soft px-3 py-2.5 text-right font-mono tabular-nums">
+                        <p className="font-bold text-primary">
+                          {formatUsd(row.adjusted_unit_price)}
+                        </p>
+                        {row.deduction_skipped ? (
+                          <div className="mt-0.5 flex justify-end">
+                            <Badge variant="warning">Skipped</Badge>
+                          </div>
+                        ) : hasDeduction ? (
+                          <p className="text-[10px] text-muted-foreground">
+                            Bid {formatUsd(row.winning_unit_price)} ·{" "}
+                            <span className="text-success">
+                              -{formatUsd(row.deduction_amount)}
+                            </span>
+                            {DEDUCTION_TAGS[row.deduction_scope]
+                              ? ` (${DEDUCTION_TAGS[row.deduction_scope]})`
+                              : ""}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-muted-foreground">
+                        {codeVal}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {row.winning_username ? (
+                            <span className="font-mono font-semibold text-foreground">
+                              {row.winning_username}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                          {row.bid_count > 1 ? (
+                            <Badge variant="secondary">
+                              {row.bid_count} bids
+                            </Badge>
+                          ) : null}
+                          {row.has_tie ? (
+                            <Badge variant="warning">
+                              TIE ({row.tied_bid_count})
+                            </Badge>
+                          ) : null}
+                          {row.has_tie_override ? (
+                            <Badge variant="info">Override</Badge>
+                          ) : null}
+                          {row.price_warning_triggered ? (
+                            <span
+                              title={
+                                row.price_warning_summary ??
+                                "Outside historical price range"
+                              }
+                            >
+                              <Badge variant="warning">Price Outlier</Badge>
+                            </span>
+                          ) : null}
                         </div>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap bg-primary-soft px-3 py-2.5 text-right font-mono font-bold tabular-nums text-primary">
-                      {formatUsd(row.adjusted_unit_price)}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5">
-                      <div className="flex items-center gap-1.5">
-                        {row.winning_username ? (
-                          <span className="font-mono font-semibold text-foreground">
-                            {row.winning_username}
-                          </span>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                        {row.has_tie ? (
-                          <Badge variant="warning">
-                            TIE ({row.tied_bid_count})
-                          </Badge>
-                        ) : null}
-                        {row.has_tie_override ? (
-                          <Badge variant="info">Override</Badge>
-                        ) : null}
-                        {row.price_warning_triggered ? (
-                          <span title={row.price_warning_summary ?? "Outside historical price range"}>
-                            <Badge variant="warning">Price Outlier</Badge>
-                          </span>
-                        ) : null}
-                      </div>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-foreground">
-                      {formatUsd(row.adjusted_extended_total)}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                      {row.bid_count > 0 ? (
-                        <Badge variant="secondary">{row.bid_count}</Badge>
-                      ) : (
-                        <span className="text-muted-foreground">0</span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground">
-                      {formatUsd(row.runner_up_price)}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </DataTableShell>
@@ -841,13 +1057,21 @@ function AdminBidsConsole() {
         </div>
       ) : null}
 
-      {activeTab === "returned_sheets" && selectedAuctionId ? (
+      {activeTab === "returned_sheets" && selectedAuctionId && selectedBatchId ? (
         <ReturnedSheetsPanel
-          key={selectedAuctionId}
+          key={`${selectedAuctionId}:${selectedBatchId}`}
           auctionId={selectedAuctionId}
+          auctionBatchId={selectedBatchId}
+          batchName={selectedBatch?.batch_name}
           sheets={overview?.sheets ?? []}
           onSaved={reload}
           onViewAggregated={() => setActiveTab("aggregated")}
+        />
+      ) : activeTab === "returned_sheets" && batchesReady && !selectedBatchId ? (
+        <EmptyState
+          icon={<Upload className="h-5 w-5" />}
+          title="No batch available in this auction"
+          description="Create a batch and publish Verizon bid sheets on the Imports page before uploading offline client bid files."
         />
       ) : null}
 

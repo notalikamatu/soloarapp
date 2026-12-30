@@ -44,6 +44,7 @@ import { biddingApi, type CustomerBidFilter } from "@/lib/bidding";
 import { pricingApi } from "@/lib/pricing";
 import type { PaginationMeta } from "@/types/api";
 import type {
+  AuctionBatchRecord,
   AuctionBidSheets,
   AuctionRecord,
   BidSheetGridRow,
@@ -95,16 +96,23 @@ function CustomerBidSheetsWorkspace() {
   const { toast } = useToast();
 
   const initialAuctionId = searchParams.get("auction_id") ?? "";
+  const initialBatchId = searchParams.get("batch_id") ?? "";
   const initialImportId = searchParams.get("import_id") ?? "";
 
-  // Auctions list & selection
+  // Auctions & batches list & selection
   const [auctions, setAuctions] = React.useState<AuctionRecord[]>([]);
   const [selectedAuctionId, setSelectedAuctionId] =
     React.useState(initialAuctionId);
   const [isLoadingAuctions, setIsLoadingAuctions] = React.useState(true);
   const [auctionsError, setAuctionsError] = React.useState<unknown>(null);
 
-  // Published Verizon bid sheets in selected auction
+  const [batches, setBatches] = React.useState<AuctionBatchRecord[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = React.useState(initialBatchId);
+  const [batchesResolvedAuctionId, setBatchesResolvedAuctionId] =
+    React.useState("");
+  const [batchesTick, setBatchesTick] = React.useState(0);
+
+  // Published Verizon bid sheets in selected auction + batch
   const [sheetsPayload, setSheetsPayload] =
     React.useState<AuctionBidSheets | null>(null);
   const [activeImportId, setActiveImportId] = React.useState(initialImportId);
@@ -125,18 +133,26 @@ function CustomerBidSheetsWorkspace() {
   const [rowsTick, setRowsTick] = React.useState(0);
   const [rowsResolvedKey, setRowsResolvedKey] = React.useState("");
 
-  const sheetsRequestKey = selectedAuctionId
-    ? `${selectedAuctionId}:${sheetsTick}`
+  const batchesReady =
+    Boolean(selectedAuctionId) &&
+    batchesResolvedAuctionId === selectedAuctionId;
+  const isLoadingBatches = Boolean(selectedAuctionId) && !batchesReady;
+  const hasScopedBatch = batchesReady && Boolean(selectedBatchId);
+
+  const sheetsRequestKey = hasScopedBatch
+    ? `${selectedAuctionId}:${selectedBatchId}:${sheetsTick}`
     : "";
   const isLoadingSheets =
-    Boolean(sheetsRequestKey) && sheetsResolvedKey !== sheetsRequestKey;
+    isLoadingBatches ||
+    (Boolean(sheetsRequestKey) && sheetsResolvedKey !== sheetsRequestKey);
 
   const rowsRequestKey =
-    selectedAuctionId && activeImportId
-      ? `${selectedAuctionId}:${activeImportId}:${page}:${debouncedSearch}:${bidFilter}:${rowsTick}`
+    hasScopedBatch && activeImportId
+      ? `${selectedAuctionId}:${selectedBatchId}:${activeImportId}:${page}:${debouncedSearch}:${bidFilter}:${rowsTick}`
       : "";
   const isLoadingRows =
-    Boolean(rowsRequestKey) && rowsResolvedKey !== rowsRequestKey;
+    isLoadingBatches ||
+    (Boolean(rowsRequestKey) && rowsResolvedKey !== rowsRequestKey);
 
   // Local edits for the currently visible page (`auction_item_id -> raw input string`)
   const [localPrices, setLocalPrices] = React.useState<Record<string, string>>(
@@ -225,14 +241,89 @@ function CustomerBidSheetsWorkspace() {
     return () => controller.abort();
   }, []);
 
-  // Load published Verizon bid sheets for selected auction
+  // Load accessible batches for selected auction
   React.useEffect(() => {
-    if (!selectedAuctionId || !sheetsRequestKey) return;
+    if (!selectedAuctionId) return;
+    const controller = new AbortController();
+    const auctionId = selectedAuctionId;
+    auctionsApi
+      .listBatches(auctionId, controller.signal)
+      .then((res) => {
+        setBatches(res.data);
+        setSelectedBatchId((prev) => {
+          if (prev && res.data.some((b) => b.id === prev)) return prev;
+          return (
+            res.data.find((b) => b.status === "published")?.id ??
+            res.data.find((b) => b.status === "closed")?.id ??
+            res.data[0]?.id ??
+            ""
+          );
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBatches([]);
+          setSelectedBatchId("");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBatchesResolvedAuctionId(auctionId);
+        }
+      });
+    return () => controller.abort();
+  }, [selectedAuctionId, batchesTick]);
+
+  // React in real time to batch open/reopen/close notifications and inbox clicks
+  React.useEffect(() => {
+    function handleBatchStatusChanged() {
+      setBatchesTick((t) => t + 1);
+      setSheetsTick((t) => t + 1);
+      setRowsTick((t) => t + 1);
+    }
+
+    function handleSelectBatch(event: Event) {
+      const detail = (
+        event as CustomEvent<{ auctionId?: string; batchId?: string }>
+      ).detail;
+      if (!detail?.auctionId || !detail?.batchId) return;
+      setSheetsPayload(null);
+      setRows([]);
+      setPagination(undefined);
+      setSelectedAuctionId(detail.auctionId);
+      setSelectedBatchId(detail.batchId);
+      setActiveImportId("");
+      setPage(1);
+      setBatchesTick((t) => t + 1);
+      setSheetsTick((t) => t + 1);
+    }
+
+    window.addEventListener(
+      "wessbids:batch-status-changed",
+      handleBatchStatusChanged,
+    );
+    window.addEventListener("wessbids:select-batch", handleSelectBatch);
+    return () => {
+      window.removeEventListener(
+        "wessbids:batch-status-changed",
+        handleBatchStatusChanged,
+      );
+      window.removeEventListener("wessbids:select-batch", handleSelectBatch);
+    };
+  }, []);
+
+  // Load published Verizon bid sheets strictly for selected auction + batch
+  React.useEffect(() => {
+    if (!selectedAuctionId || !selectedBatchId || !sheetsRequestKey) return;
     const controller = new AbortController();
     const requestKey = sheetsRequestKey;
 
     biddingApi
-      .listAuctionBidSheets(selectedAuctionId, controller.signal)
+      .listAuctionBidSheets(
+        selectedAuctionId,
+        selectedBatchId,
+        controller.signal,
+      )
       .then((res) => {
         setSheetsError(null);
         setSheetsPayload(res.data);
@@ -253,7 +344,7 @@ function CustomerBidSheetsWorkspace() {
       });
 
     return () => controller.abort();
-  }, [selectedAuctionId, sheetsRequestKey]);
+  }, [selectedAuctionId, selectedBatchId, sheetsRequestKey]);
 
   // Load Excel-grid rows for active Verizon sheet
   React.useEffect(() => {
@@ -562,6 +653,7 @@ function CustomerBidSheetsWorkspace() {
     try {
       const res = await biddingApi.submitBulk({
         auction_id: selectedAuctionId,
+        auction_batch_id: selectedBatchId || undefined,
         import_ids: bulkSelectedImports,
         idempotency_key: `bulk-${selectedAuctionId}-${Date.now()}`,
         notes: bulkNotes.trim() || undefined,
@@ -648,12 +740,35 @@ function CustomerBidSheetsWorkspace() {
     }
   }
 
-  const readOnlyHeaders = React.useMemo(() => {
+  const extraCustomHeaders = React.useMemo(() => {
     if (!activeSheet) return [];
     const offerColLower = activeSheet.offer_price_column.toLowerCase();
-    return activeSheet.headers.filter(
-      (h) => h.toLowerCase() !== offerColLower,
-    );
+    const standardKeys = new Set([
+      "listing_id",
+      "listingid",
+      "oem",
+      "sku",
+      "description",
+      "disposition",
+      "quantity",
+      "qty",
+      "unit_offer_price",
+      "offer_price",
+      "code",
+      "sales_customer",
+      "username",
+      "winning_username",
+      "prop65_warning",
+    ]);
+    return activeSheet.headers.filter((h) => {
+      if (h.toLowerCase() === offerColLower) return false;
+      const norm = h
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_|_$/g, "");
+      return !standardKeys.has(norm) && !norm.startsWith("prop65");
+    });
   }, [activeSheet]);
 
   const pageVisibleStats = React.useMemo(() => {
@@ -707,30 +822,76 @@ function CustomerBidSheetsWorkspace() {
         }
       />
 
-      {/* Auction Selector + Live Window Summary */}
-      <div className="grid gap-4 bg-muted p-4 sm:p-5 lg:grid-cols-[1.4fr_1fr]">
-        <FormField id="bid-auction-select" label="Active Auction Event">
-          <Select
-            id="bid-auction-select"
-            value={selectedAuctionId}
-            placeholder="Select an auction…"
-            options={auctions.map((a) => ({
-              value: a.id,
-              label: a.title,
-              description: `${a.status.toUpperCase()}${a.closes_at ? ` · Closes ${formatAuctionDateCompact(a.closes_at)}` : ""}`,
-            }))}
-            onValueChange={async (next) => {
-              if (next === selectedAuctionId) return;
-              await flushDrafts(selectedAuctionId, activeImportId);
-              setSheetsPayload(null);
-              setRows([]);
-              setPagination(undefined);
-              setSelectedAuctionId(next);
-              setActiveImportId("");
-              setPage(1);
-            }}
-          />
-        </FormField>
+      {/* Auction & Batch Selector + Live Window Summary */}
+      <div className="space-y-4 bg-muted p-4 sm:p-5">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <FormField id="bid-auction-select" label="Active Auction Event">
+            <Select
+              id="bid-auction-select"
+              value={selectedAuctionId}
+              placeholder="Select an auction…"
+              options={auctions.map((a) => ({
+                value: a.id,
+                label: a.title,
+                description: `${a.status.toUpperCase()}${a.closes_at ? ` · Closes ${formatAuctionDateCompact(a.closes_at)}` : ""}`,
+              }))}
+              onValueChange={async (next) => {
+                if (next === selectedAuctionId) return;
+                await flushDrafts(selectedAuctionId, activeImportId);
+                setBatches([]);
+                setSelectedBatchId("");
+                setSheetsPayload(null);
+                setRows([]);
+                setPagination(undefined);
+                setSelectedAuctionId(next);
+                setActiveImportId("");
+                setPage(1);
+              }}
+            />
+          </FormField>
+
+          <FormField
+            id="bid-batch-select"
+            label="Active Batch"
+            hint="Only the currently open batch accepts new bids and revisions. Closed batches remain read-only."
+          >
+            <Select
+              id="bid-batch-select"
+              value={selectedBatchId}
+              disabled={!selectedAuctionId || isLoadingBatches || batches.length === 0}
+              placeholder={
+                isLoadingBatches
+                  ? "Loading batches…"
+                  : batches.length === 0
+                    ? "No published batches yet"
+                    : "Select a batch…"
+              }
+              options={batches.map((b) => {
+                const isOpenBatch =
+                  b.status === "published" &&
+                  (!sheetsPayload?.newest_batch_id ||
+                    b.id === sheetsPayload.newest_batch_id);
+                return {
+                  value: b.id,
+                  label: isOpenBatch
+                    ? `${b.batch_name} (Open)`
+                    : `${b.batch_name} (Closed)`,
+                  description: `${isOpenBatch ? "OPEN FOR BIDDING" : "CLOSED · READ-ONLY"} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+                };
+              })}
+              onValueChange={async (next) => {
+                if (next === selectedBatchId) return;
+                await flushDrafts(selectedAuctionId, activeImportId);
+                setSheetsPayload(null);
+                setRows([]);
+                setPagination(undefined);
+                setSelectedBatchId(next);
+                setActiveImportId("");
+                setPage(1);
+              }}
+            />
+          </FormField>
+        </div>
 
         {sheetsPayload ? (
           <div className="grid grid-cols-3 gap-2">
@@ -744,7 +905,7 @@ function CustomerBidSheetsWorkspace() {
             </div>
             <div className="bg-card px-3 py-2.5">
               <p className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                Submitted
+                Submitted (Batch)
               </p>
               <p className="mt-1 text-sm font-semibold tabular-nums text-success">
                 {sheetsPayload.total_submitted_count.toLocaleString()}
@@ -772,9 +933,35 @@ function CustomerBidSheetsWorkspace() {
             <Lock className="h-4 w-4" />
             <span>Bidding Window Closed</span>
           </AlertTitle>
-          <AlertDescription>
-            {sheetsPayload.bidding_closed_reason ??
-              "This auction is no longer accepting new bids or revisions. You can still inspect and download your submitted sheets."}
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+            <span>
+              {sheetsPayload.bidding_closed_reason ??
+                "This auction or batch is no longer accepting new bids or revisions. You can still inspect and download your submitted sheets."}
+            </span>
+            {sheetsPayload.newest_batch_id &&
+            sheetsPayload.newest_batch_id !== selectedBatchId &&
+            batches.some(
+              (b) =>
+                b.id === sheetsPayload.newest_batch_id &&
+                b.status === "published",
+            ) ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const newestId = sheetsPayload.newest_batch_id ?? "";
+                  if (!newestId) return;
+                  setSheetsPayload(null);
+                  setRows([]);
+                  setPagination(undefined);
+                  setSelectedBatchId(newestId);
+                  setActiveImportId("");
+                  setPage(1);
+                }}
+              >
+                Switch to Open Batch
+              </Button>
+            ) : null}
           </AlertDescription>
         </Alert>
       ) : sheetsPayload?.closes_at ? (
@@ -812,8 +999,8 @@ function CustomerBidSheetsWorkspace() {
         {!sheetsPayload || sheetsPayload.sheets.length === 0 ? (
           <EmptyState
             icon={<FileSpreadsheet className="h-5 w-5" />}
-            title="No published bid sheets in this auction yet"
-            description="Once an administrator publishes Verizon bid workbooks for this auction, each file will appear here ready for bidding."
+            title="No published bid sheets in this batch yet"
+            description="Once an administrator publishes Verizon bid workbooks into the selected batch, each file will appear here ready for bidding."
           />
         ) : (
           <div className="space-y-5">
@@ -1020,11 +1207,34 @@ function CustomerBidSheetsWorkspace() {
                     />
                   ) : (
                     <div className="-mx-4 overflow-x-auto sm:mx-0">
-                      <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                      <table className="w-full min-w-[1040px] border-collapse text-left text-xs">
                         <thead>
-                          <tr className="bg-secondary text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
                             <th className="w-12 px-2.5 py-3 text-right">#</th>
-                            {readOnlyHeaders.map((header) => (
+                            <th className="whitespace-nowrap px-3 py-3">
+                              Listing Id
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-3">OEM</th>
+                            <th className="whitespace-nowrap px-3 py-3">SKU</th>
+                            <th className="whitespace-nowrap px-3 py-3">
+                              Description
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-3">
+                              Disposition
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-3 text-right">
+                              Quantity
+                            </th>
+                            <th className="w-44 whitespace-nowrap bg-primary-soft px-3 py-3 text-right text-primary">
+                              Unit_Offer_Price
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-3">
+                              Code
+                            </th>
+                            <th className="whitespace-nowrap px-3 py-3">
+                              Sales Customer
+                            </th>
+                            {extraCustomHeaders.map((header) => (
                               <th
                                 key={header}
                                 className="whitespace-nowrap px-3 py-3"
@@ -1032,9 +1242,6 @@ function CustomerBidSheetsWorkspace() {
                                 {header}
                               </th>
                             ))}
-                            <th className="w-44 whitespace-nowrap bg-primary-soft px-3 py-3 text-primary">
-                              {activeSheet.offer_price_column} (Editable)
-                            </th>
                             <th className="w-28 whitespace-nowrap px-3 py-3 text-right">
                               Line Total
                             </th>
@@ -1058,6 +1265,17 @@ function CustomerBidSheetsWorkspace() {
                               !sheetsPayload.bidding_open ||
                               row.submitted_status === "locked" ||
                               row.availability_status !== "published";
+                            const oemVal =
+                              row.category ?? row.cells["OEM"] ?? "—";
+                            const skuVal = row.sku ?? row.cells["SKU"] ?? "—";
+                            const descVal =
+                              row.description ??
+                              row.cells["Description"] ??
+                              "—";
+                            const dispVal =
+                              row.grade ?? row.cells["Disposition"] ?? "—";
+                            const codeVal =
+                              row.code || row.cells["Code"]?.trim() || "N/A";
 
                             return (
                               <tr
@@ -1069,36 +1287,29 @@ function CustomerBidSheetsWorkspace() {
                                 <td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground">
                                   {row.source_row_number}
                                 </td>
-                                {readOnlyHeaders.map((header) => {
-                                  const cellVal =
-                                    row.cells[header] ??
-                                    (header.toLowerCase().includes("listing")
-                                      ? row.source_item_id
-                                      : "");
-                                  const isIdCol =
-                                    header.toLowerCase().includes("listing") ||
-                                    header.toLowerCase().includes("sku");
-                                  const isQtyCol =
-                                    header.toLowerCase() === "quantity" ||
-                                    header.toLowerCase() === "qty";
-                                  return (
-                                    <td
-                                      key={header}
-                                      className={`px-3 py-2 ${
-                                        isIdCol
-                                          ? "whitespace-nowrap font-mono font-semibold text-foreground"
-                                          : isQtyCol
-                                            ? "whitespace-nowrap text-right font-mono tabular-nums text-foreground"
-                                            : "max-w-[260px] truncate text-foreground"
-                                      }`}
-                                      title={cellVal}
-                                    >
-                                      {cellVal || "—"}
-                                    </td>
-                                  );
-                                })}
+                                <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-foreground">
+                                  {row.source_item_id}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-foreground">
+                                  {oemVal}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-foreground">
+                                  {skuVal}
+                                </td>
+                                <td
+                                  className="max-w-[260px] truncate px-3 py-2 text-foreground"
+                                  title={descVal}
+                                >
+                                  {descVal}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-foreground">
+                                  {dispVal}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums text-foreground">
+                                  {row.quantity}
+                                </td>
 
-                                {/* ONLY EDITABLE COLUMN: Unit Offer Price */}
+                                {/* ONLY EDITABLE COLUMN: Unit_Offer_Price */}
                                 <td
                                   className={`px-2 py-1.5 ${
                                     priceWarnings[row.auction_item_id]
@@ -1126,7 +1337,7 @@ function CustomerBidSheetsWorkspace() {
                                         disabled={isLocked}
                                         value={val}
                                         placeholder="0.00"
-                                        aria-label={`Unit Offer Price for Listing ${row.source_item_id}`}
+                                        aria-label={`Unit_Offer_Price for Listing ${row.source_item_id}`}
                                         onChange={(e) =>
                                           handlePriceChange(row, e.target.value)
                                         }
@@ -1168,6 +1379,26 @@ function CustomerBidSheetsWorkspace() {
                                     ) : null}
                                   </div>
                                 </td>
+
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">
+                                  {codeVal}
+                                </td>
+
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-foreground">
+                                  {val.trim()
+                                    ? sheetsPayload.customer_username
+                                    : "—"}
+                                </td>
+
+                                {extraCustomHeaders.map((header) => (
+                                  <td
+                                    key={header}
+                                    className="max-w-[200px] truncate px-3 py-2 text-foreground"
+                                    title={row.cells[header] ?? ""}
+                                  >
+                                    {row.cells[header] || "—"}
+                                  </td>
+                                ))}
 
                                 <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-medium tabular-nums text-foreground">
                                   {liveTotal}

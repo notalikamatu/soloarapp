@@ -18,6 +18,7 @@ import type {
 
 export interface ListResultsQuery extends PaginationQuery {
   auction_id?: string;
+  auction_batch_id?: string;
   customer_id?: string;
   outcome_status?: OutcomeStatus | "";
   search?: string;
@@ -32,11 +33,15 @@ export interface CustomerHistoryQuery extends PaginationQuery {
 export const resultsApi = {
   matchVerizonWonBids: (params: {
     auction_id: string;
+    auction_batch_id?: string;
     file: File;
     export_id?: string;
   }) => {
     const form = new FormData();
     form.append("auction_id", params.auction_id);
+    if (params.auction_batch_id?.trim()) {
+      form.append("auction_batch_id", params.auction_batch_id.trim());
+    }
     if (params.export_id?.trim()) {
       form.append("export_id", params.export_id.trim());
     }
@@ -53,6 +58,7 @@ export const resultsApi = {
         page: query.page,
         per_page: query.per_page ?? 50,
         auction_id: query.auction_id || undefined,
+        auction_batch_id: query.auction_batch_id || undefined,
         customer_id: query.customer_id || undefined,
         outcome_status: query.outcome_status || undefined,
         search: query.search?.trim() || undefined,
@@ -61,10 +67,18 @@ export const resultsApi = {
       cache: "no-store",
     }),
 
-  listAuctionWinners: (auctionId: string, signal?: AbortSignal) =>
+  listAuctionWinners: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<CustomerWinnerSummary[]>>(
       `/results/auctions/${auctionId}/winners`,
-      { signal, cache: "no-store" },
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+        signal,
+        cache: "no-store",
+      },
     ),
 
   downloadAuctionWinners: (
@@ -73,11 +87,13 @@ export const resultsApi = {
     format: ExportFileFormat = "xlsx",
     customerId?: string,
     mode?: "customer" | "internal",
+    auctionBatchId?: string,
   ) =>
     triggerAuthenticatedDownload(
       `/results/auctions/${auctionId}/winners/download`,
       fallbackFilename,
       {
+        auction_batch_id: auctionBatchId || undefined,
         format,
         customer_id: customerId || undefined,
         mode: mode || undefined,
@@ -93,10 +109,18 @@ export const resultsApi = {
     },
   ) => api.put<ApiResponse<unknown>>(`/results/${resultId}/outcome`, payload),
 
-  listInvoices: (auctionId: string, signal?: AbortSignal) =>
+  listInvoices: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<AwardInvoice[]>>(
       `/results/auctions/${auctionId}/invoices`,
-      { signal, cache: "no-store" },
+      {
+        query: { auction_batch_id: auctionBatchId || undefined },
+        signal,
+        cache: "no-store",
+      },
     ),
 
   downloadInvoice: (invoice: AwardInvoice) =>

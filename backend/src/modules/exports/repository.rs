@@ -330,6 +330,13 @@ pub async fn list_exports(
         count_qb.push(" AND e.auction_id = ");
         count_qb.push_bind(aid);
     }
+    if let Some(bid) = query.auction_batch_id {
+        count_qb.push(" AND (e.auction_batch_id = ");
+        count_qb.push_bind(bid);
+        count_qb.push(" OR (e.auction_batch_id IS NULL AND EXISTS (SELECT 1 FROM imports imp_f WHERE imp_f.id = e.import_id AND imp_f.auction_batch_id = ");
+        count_qb.push_bind(bid);
+        count_qb.push(")))");
+    }
     if let Some(et) = query.export_type {
         count_qb.push(" AND e.export_type = ");
         count_qb.push_bind(et.as_str());
@@ -356,6 +363,13 @@ pub async fn list_exports(
     if let Some(aid) = query.auction_id {
         data_qb.push(" AND e.auction_id = ");
         data_qb.push_bind(aid);
+    }
+    if let Some(bid) = query.auction_batch_id {
+        data_qb.push(" AND (e.auction_batch_id = ");
+        data_qb.push_bind(bid);
+        data_qb.push(" OR (e.auction_batch_id IS NULL AND EXISTS (SELECT 1 FROM imports imp_f WHERE imp_f.id = e.import_id AND imp_f.auction_batch_id = ");
+        data_qb.push_bind(bid);
+        data_qb.push(")))");
     }
     if let Some(et) = query.export_type {
         data_qb.push(" AND e.export_type = ");
@@ -484,12 +498,13 @@ pub async fn fetch_all_snapshots_for_export(
     Ok(rows)
 }
 
-/// Fetch the most recent `highest_bid_snapshots` record per `Listing Id` across an auction,
+/// Fetch the most recent `highest_bid_snapshots` record per `Listing Id` across an auction (or chosen batch),
 /// preferring files made for submission over internal reports
 /// (used when Verizon returns Won Bids without specifying a single export ID).
 pub async fn fetch_latest_snapshots_for_auction(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<HighestBidSnapshotRow>> {
     let rows = sqlx::query_as::<_, HighestBidSnapshotRow>(
         r#"
@@ -519,7 +534,9 @@ pub async fn fetch_latest_snapshots_for_auction(
             s.created_at
         FROM highest_bid_snapshots s
         JOIN exports e ON e.id = s.export_id
+        JOIN auction_items ai ON ai.id = s.auction_item_id
         WHERE s.auction_id = $1
+          AND ($2::UUID IS NULL OR ai.auction_batch_id = $2)
         ORDER BY
             s.auction_item_id,
             (e.export_type IN ('wess_submission', 'verizon_sheet')) DESC,
@@ -527,6 +544,7 @@ pub async fn fetch_latest_snapshots_for_auction(
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)

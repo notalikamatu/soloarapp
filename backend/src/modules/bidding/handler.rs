@@ -15,12 +15,12 @@ use crate::shared::{
 
 use super::dto::{
     AdminAggregatedBidResponse, AdminAggregatedBidsQuery, AdminAuctionBidOverviewResponse,
-    AdminCustomerSheetPreviewRow, AuctionBidSheetsResponse, AuctionDeductionsResponse,
-    BidRevisionResponse, BidSheetGridRowResponse, BidSheetRowsQuery, BidSubmissionResponse,
-    CompetingBidResponse, CustomerSubmittedFileResponse, DownloadBidFileQuery,
-    ImportCustomerPricesResponse, MyBidItemResponse, MyBidsQuery, SaveDraftsRequest,
-    SaveDraftsResponse, SubmissionPriceRequest, SubmitBulkBidsRequest, SubmitSheetBidsRequest, TieOverrideRequest,
-    UpdateAuctionDeductionsRequest,
+    AdminCustomerSheetPreviewRow, AuctionBatchFilterQuery, AuctionBidSheetsResponse,
+    AuctionDeductionsResponse, BidRevisionResponse, BidSheetGridRowResponse, BidSheetRowsQuery,
+    BidSubmissionResponse, CompetingBidResponse, CustomerSubmittedFileResponse,
+    DownloadBidFileQuery, ImportCustomerPricesResponse, MyBidItemResponse, MyBidsQuery,
+    SaveDraftsRequest, SaveDraftsResponse, SubmissionPriceRequest, SubmitBulkBidsRequest,
+    SubmitSheetBidsRequest, TieOverrideRequest, UpdateAuctionDeductionsRequest,
 };
 use super::service;
 
@@ -48,15 +48,20 @@ fn file_download_response(payload: DownloadFilePayload) -> AppResult<Response> {
     get,
     path = "/api/v1/auctions/{auction_id}/bid-sheets",
     tag = "bidding",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchFilterQuery
+    ),
     responses((status = 200, description = "Published bid sheets for customer bidding", body = AuctionBidSheetsResponse))
 )]
 pub async fn list_auction_bid_sheets(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchFilterQuery>,
 ) -> AppResult<ApiResponse<AuctionBidSheetsResponse>> {
-    let data = service::list_auction_bid_sheets(&state, &auth, auction_id).await?;
+    let data =
+        service::list_auction_bid_sheets(&state, &auth, auction_id, query.auction_batch_id).await?;
     Ok(ok(data))
 }
 
@@ -248,7 +253,13 @@ pub async fn list_my_submitted_files(
     RequireCustomer(customer): RequireCustomer,
     ApiQuery(query): ApiQuery<MyBidsQuery>,
 ) -> AppResult<ApiResponse<Vec<CustomerSubmittedFileResponse>>> {
-    let data = service::list_my_submitted_files(&state, &customer, query.auction_id).await?;
+    let data = service::list_my_submitted_files(
+        &state,
+        &customer,
+        query.auction_id,
+        query.auction_batch_id,
+    )
+    .await?;
     Ok(ok(data))
 }
 
@@ -321,15 +332,25 @@ pub async fn list_bid_item_revisions(
     get,
     path = "/api/v1/admin/auctions/{auction_id}/bid-overview",
     tag = "bidding",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchFilterQuery
+    ),
     responses((status = 200, description = "Admin auction bid overview", body = AdminAuctionBidOverviewResponse))
 )]
 pub async fn get_admin_auction_bid_overview(
     State(state): State<AppState>,
     RequireAdmin(admin): RequireAdmin,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchFilterQuery>,
 ) -> AppResult<ApiResponse<AdminAuctionBidOverviewResponse>> {
-    let data = service::get_admin_auction_bid_overview(&state, &admin, auction_id).await?;
+    let data = service::get_admin_auction_bid_overview(
+        &state,
+        &admin,
+        auction_id,
+        query.auction_batch_id,
+    )
+    .await?;
     Ok(ok(data))
 }
 
@@ -498,15 +519,20 @@ pub async fn set_submission_price(
     get,
     path = "/api/v1/admin/auctions/{auction_id}/deductions",
     tag = "bidding",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchFilterQuery
+    ),
     responses((status = 200, description = "Auction invisible unit price deductions", body = AuctionDeductionsResponse))
 )]
 pub async fn get_auction_deductions(
     State(state): State<AppState>,
     RequireAdmin(admin): RequireAdmin,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchFilterQuery>,
 ) -> AppResult<ApiResponse<AuctionDeductionsResponse>> {
-    let data = service::get_auction_deductions(&state, &admin, auction_id).await?;
+    let data =
+        service::get_auction_deductions(&state, &admin, auction_id, query.auction_batch_id).await?;
     Ok(ok(data))
 }
 
@@ -530,12 +556,15 @@ pub async fn update_auction_deductions(
     Ok(ok(data))
 }
 
-/// Admin clear of all invisible deductions on an auction back to `$0.00`.
+/// Admin clear of all invisible deductions on an auction (or selected batch) back to `$0.00`.
 #[utoipa::path(
     delete,
     path = "/api/v1/admin/auctions/{auction_id}/deductions",
     tag = "bidding",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchFilterQuery
+    ),
     responses((status = 200, description = "Cleared auction deductions", body = AuctionDeductionsResponse))
 )]
 pub async fn clear_auction_deductions(
@@ -543,7 +572,15 @@ pub async fn clear_auction_deductions(
     RequireAdmin(admin): RequireAdmin,
     ctx: ClientContext,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchFilterQuery>,
 ) -> AppResult<ApiResponse<AuctionDeductionsResponse>> {
-    let data = service::clear_auction_deductions(&state, &ctx, &admin, auction_id).await?;
+    let data = service::clear_auction_deductions(
+        &state,
+        &ctx,
+        &admin,
+        auction_id,
+        query.auction_batch_id,
+    )
+    .await?;
     Ok(ok(data))
 }

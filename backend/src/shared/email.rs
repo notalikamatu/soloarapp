@@ -293,6 +293,103 @@ impl EmailService {
             .await
     }
 
+    /// Notify an authorized customer via Resend when a batch is opened, reopened, or closed.
+    pub async fn send_batch_status_notification(
+        &self,
+        to_email: &str,
+        recipient_name: &str,
+        auction_title: &str,
+        batch_name: &str,
+        event: &str,
+        action_url: &str,
+    ) -> AppResult<()> {
+        let safe_name = escape_html(recipient_name);
+        let safe_auction = escape_html(auction_title);
+        let safe_batch = escape_html(batch_name);
+        let safe_url = escape_html(action_url);
+
+        let (subject, heading, badge_label, badge_bg, badge_color, intro, cta_label) = match event {
+            "reopened" => (
+                format!("Batch Reopened: {batch_name} — {auction_title}"),
+                format!("Batch reopened: {safe_batch}"),
+                "BATCH REOPENED",
+                "#e8f3ff",
+                "#0071e3",
+                format!(
+                    "Bidding has been reopened for batch <strong>{safe_batch}</strong> in <strong>{safe_auction}</strong>. You can now enter or revise your unit offer prices before it closes."
+                ),
+                "Open Bid Sheets",
+            ),
+            "closed" => (
+                format!("Batch Closed: {batch_name} — {auction_title}"),
+                format!("Batch closed: {safe_batch}"),
+                "BATCH CLOSED",
+                "#f2f2f7",
+                "#3a3a3c",
+                format!(
+                    "Batch <strong>{safe_batch}</strong> in <strong>{safe_auction}</strong> is now closed for bidding. Your submitted offers are locked and ready for aggregation."
+                ),
+                "View My Submitted Bids",
+            ),
+            _ => (
+                format!("Batch Open for Bidding: {batch_name} — {auction_title}"),
+                format!("Batch open: {safe_batch}"),
+                "BATCH OPEN",
+                "#eaf7ee",
+                "#1d7a3c",
+                format!(
+                    "Batch <strong>{safe_batch}</strong> in <strong>{safe_auction}</strong> is now open for bidding. Open your Bid Sheets workspace to enter unit offer prices."
+                ),
+                "Open Bid Sheets",
+            ),
+        };
+
+        let html = format!(
+            r#"<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0;padding:24px;background-color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1d1d1f;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background-color:#ffffff;">
+    <tr>
+      <td style="padding:32px;">
+        <p style="margin:0 0 12px 0;font-size:12px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#636366;">WessBids</p>
+        <p style="margin:0 0 12px 0;"><span style="display:inline-block;padding:4px 8px;background-color:{badge_bg};color:{badge_color};font-size:11px;font-weight:600;letter-spacing:0.05em;">{badge_label}</span></p>
+        <h1 style="margin:0 0 16px 0;font-size:22px;font-weight:600;line-height:1.25;color:#1d1d1f;">{heading}</h1>
+        <p style="margin:0 0 16px 0;font-size:15px;line-height:1.6;color:#1d1d1f;">Hello {safe_name},</p>
+        <p style="margin:0 0 24px 0;font-size:15px;line-height:1.6;color:#636366;">{intro}</p>
+        <p style="margin:0 0 24px 0;">
+          <a href="{safe_url}" style="display:inline-block;padding:12px 24px;background-color:#0071e3;color:#ffffff;font-size:14px;font-weight:600;text-decoration:none;">{cta_label}</a>
+        </p>
+        <p style="margin:0;font-size:12px;line-height:1.5;color:#636366;">You are receiving this notification because you have access to this auction on WessBids.</p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"#
+        );
+
+        let text_intro = match event {
+            "reopened" => format!(
+                "Bidding has been reopened for batch \"{batch_name}\" in {auction_title}. You can now enter or revise your unit offer prices."
+            ),
+            "closed" => format!(
+                "Batch \"{batch_name}\" in {auction_title} is now closed for bidding. Your submitted offers are locked."
+            ),
+            _ => format!(
+                "Batch \"{batch_name}\" in {auction_title} is now open for bidding. Open your Bid Sheets workspace to enter offers."
+            ),
+        };
+
+        let text = format!(
+            "WessBids\n\n\
+             Hello {recipient_name},\n\n\
+             {text_intro}\n\n\
+             {cta_label}: {action_url}\n"
+        );
+
+        self.send_via_resend(to_email, &subject, &html, &text, Some(action_url))
+            .await
+    }
+
     async fn send_via_resend(
         &self,
         to_email: &str,

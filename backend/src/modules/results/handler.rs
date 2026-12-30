@@ -13,8 +13,9 @@ use crate::shared::response::MessageResponse;
 use crate::shared::{ApiResponse, AppError, AppResult, FieldError, PaginatedResponse};
 
 use super::dto::{
-    AuctionResultResponse, AwardInvoiceResponse, CustomerWinnerSummaryResponse,
-    DownloadWinnersQuery, EditOutcomeRequest, ListResultsQuery, MatchVerizonWonResponse,
+    AuctionBatchResultsQuery, AuctionResultResponse, AwardInvoiceResponse,
+    CustomerWinnerSummaryResponse, DownloadWinnersQuery, EditOutcomeRequest, ListResultsQuery,
+    MatchVerizonWonResponse,
 };
 use super::history::{
     self, CustomerHistoryQuery, CustomerHistoryResponse, DownloadCustomerHistoryQuery,
@@ -54,6 +55,7 @@ pub async fn match_verizon_won_bids(
     mut multipart: Multipart,
 ) -> AppResult<ApiResponse<MatchVerizonWonResponse>> {
     let mut auction_id: Option<Uuid> = None;
+    let mut auction_batch_id: Option<Uuid> = None;
     let mut export_id: Option<Uuid> = None;
     let mut filename: Option<String> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
@@ -82,6 +84,23 @@ pub async fn match_verizon_won_bids(
                     )
                 })?;
                 auction_id = Some(parsed);
+            }
+            Some("auction_batch_id") => {
+                let raw = field.text().await.unwrap_or_default();
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = Uuid::parse_str(trimmed).map_err(|_| {
+                        AppError::validation_fields(
+                            "Invalid auction_batch_id",
+                            vec![FieldError::with_code(
+                                "auction_batch_id",
+                                "INVALID_UUID",
+                                "Select a valid batch",
+                            )],
+                        )
+                    })?;
+                    auction_batch_id = Some(parsed);
+                }
             }
             Some("export_id") => {
                 let raw = field.text().await.unwrap_or_default();
@@ -148,6 +167,7 @@ pub async fn match_verizon_won_bids(
         &ctx,
         &admin,
         aid,
+        auction_batch_id,
         export_id,
         filename.unwrap_or_else(|| "verizon_won_bids.xlsx".to_string()),
         raw_bytes,
@@ -174,20 +194,25 @@ pub async fn list_results(
     Ok(paginated(items, pagination))
 }
 
-/// Grouped per-customer winner breakdown for an auction.
+/// Grouped per-customer winner breakdown for an auction (optionally filtered by batch).
 #[utoipa::path(
     get,
     path = "/api/v1/results/auctions/{auction_id}/winners",
     tag = "results",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchResultsQuery
+    ),
     responses((status = 200, description = "Winning customers for auction", body = [CustomerWinnerSummaryResponse]))
 )]
 pub async fn list_auction_winners(
     State(state): State<AppState>,
     RequireAdmin(admin): RequireAdmin,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchResultsQuery>,
 ) -> AppResult<ApiResponse<Vec<CustomerWinnerSummaryResponse>>> {
-    let data = service::list_auction_winners(&state, &admin, auction_id).await?;
+    let data =
+        service::list_auction_winners(&state, &admin, auction_id, query.auction_batch_id).await?;
     Ok(ok(data))
 }
 
@@ -266,20 +291,26 @@ pub async fn edit_outcome(
     Ok(ok(MessageResponse::new("Result updated")))
 }
 
-/// Award Invoices for every winner in an auction.
+/// Award Invoices for every winner in an auction (optionally filtered by batch).
 #[utoipa::path(
     get,
     path = "/api/v1/results/auctions/{auction_id}/invoices",
     tag = "results",
-    params(("auction_id" = Uuid, Path, description = "Auction ID")),
+    params(
+        ("auction_id" = Uuid, Path, description = "Auction ID"),
+        AuctionBatchResultsQuery
+    ),
     responses((status = 200, description = "Award Invoices", body = [AwardInvoiceResponse]))
 )]
 pub async fn list_auction_invoices(
     State(state): State<AppState>,
     RequireAdmin(admin): RequireAdmin,
     ApiPath(auction_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<AuctionBatchResultsQuery>,
 ) -> AppResult<ApiResponse<Vec<AwardInvoiceResponse>>> {
-    Ok(ok(invoices::list_for_auction(&state, &admin, auction_id).await?))
+    Ok(ok(
+        invoices::list_for_auction(&state, &admin, auction_id, query.auction_batch_id).await?,
+    ))
 }
 
 /// Download one winner's Award Invoice.

@@ -166,7 +166,11 @@ pub struct SaleLotRow {
     pub column_mapping: serde_json::Value,
 }
 
-pub async fn list_sale_lots(pool: &DbPool, auction_id: Uuid) -> AppResult<Vec<SaleLotRow>> {
+pub async fn list_sale_lots(
+    pool: &DbPool,
+    auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
+) -> AppResult<Vec<SaleLotRow>> {
     Ok(sqlx::query_as(
         r#"
         SELECT
@@ -182,9 +186,11 @@ pub async fn list_sale_lots(pool: &DbPool, auction_id: Uuid) -> AppResult<Vec<Sa
         JOIN original_files orig ON orig.id = imp.original_file_id
         LEFT JOIN sale_details sd ON sd.import_id = imp.id
         WHERE ai.auction_id = $1
+          AND ($2::UUID IS NULL OR ai.auction_batch_id = $2)
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?)
 }
@@ -331,7 +337,11 @@ pub struct SaleDetailsRow {
     pub award_date: Option<NaiveDate>,
 }
 
-pub async fn list_sale_details(pool: &DbPool, auction_id: Uuid) -> AppResult<Vec<SaleDetailsRow>> {
+pub async fn list_sale_details(
+    pool: &DbPool,
+    auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
+) -> AppResult<Vec<SaleDetailsRow>> {
     Ok(sqlx::query_as(
         r#"
         SELECT imp.id AS import_id, orig.original_filename, sd.sale_code, sd.lot_number, sd.award_date
@@ -339,11 +349,14 @@ pub async fn list_sale_details(pool: &DbPool, auction_id: Uuid) -> AppResult<Vec
         JOIN auction_batches b ON b.id = imp.auction_batch_id
         JOIN original_files orig ON orig.id = imp.original_file_id
         LEFT JOIN sale_details sd ON sd.import_id = imp.id
-        WHERE b.auction_id = $1 AND imp.status = 'PUBLISHED'
+        WHERE b.auction_id = $1
+          AND ($2::UUID IS NULL OR imp.auction_batch_id = $2)
+          AND imp.status = 'PUBLISHED'
         ORDER BY orig.original_filename
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?)
 }

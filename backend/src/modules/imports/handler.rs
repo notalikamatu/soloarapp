@@ -12,12 +12,13 @@ use crate::modules::auth::{ClientContext, RequireAdmin};
 use crate::shared::{ApiResponse, AppError, AppResult, FieldError, PaginatedResponse};
 
 use super::dto::{
-    AddColumnRequest, AddRowRequest, ColumnMappingTemplateResponse, ConfirmImportRequest,
-    ConfirmImportResponse, CreateColumnMappingTemplateRequest, DownloadFilePayload,
-    ExportImportQuery, ImportGridRowResponse, ImportPreviewItemResponse, ImportResponse,
-    ImportRowErrorResponse, ListImportErrorsQuery, ListImportRowsQuery, ListImportsQuery,
-    RemoveColumnRequest, RenameColumnRequest, UpdateColumnMappingRequest, UpdateRowRequest,
-    UpdateWorksheetRequest,
+    AddColumnRequest, AddRowRequest, BulkConfirmImportsRequest, BulkConfirmImportsResponse,
+    ColumnMappingTemplateResponse, ConfirmImportRequest, ConfirmImportResponse,
+    CreateColumnMappingTemplateRequest, DownloadFilePayload, ExportImportQuery,
+    ExtractWorksheetsRequest, ExtractWorksheetsResponse, ImportGridRowResponse,
+    ImportPreviewItemResponse, ImportResponse, ImportRowErrorResponse, ListImportErrorsQuery,
+    ListImportRowsQuery, ListImportsQuery, RemoveColumnRequest, RenameColumnRequest,
+    UpdateColumnMappingRequest, UpdateRowRequest, UpdateWorksheetRequest,
 };
 use super::service;
 
@@ -529,6 +530,50 @@ pub async fn confirm_import(
     ApiJson(payload): ApiJson<ConfirmImportRequest>,
 ) -> AppResult<ApiResponse<ConfirmImportResponse>> {
     let outcome = service::confirm_import(&state, &ctx, &admin, id, payload).await?;
+    Ok(ok(outcome))
+}
+
+/// Confirm and publish multiple selected import files/sheets at once (admin only).
+#[utoipa::path(
+    post,
+    path = "/api/v1/imports/bulk-confirm",
+    tag = "imports",
+    request_body = BulkConfirmImportsRequest,
+    responses(
+        (status = 200, description = "Per-sheet bulk publish outcomes", body = BulkConfirmImportsResponse),
+        (status = 422, description = "Invalid bulk publish request", body = crate::shared::ErrorResponse)
+    )
+)]
+pub async fn bulk_confirm_imports(
+    State(state): State<AppState>,
+    ctx: ClientContext,
+    RequireAdmin(admin): RequireAdmin,
+    ApiJson(payload): ApiJson<BulkConfirmImportsRequest>,
+) -> AppResult<ApiResponse<BulkConfirmImportsResponse>> {
+    let outcome = service::bulk_confirm_imports(&state, &ctx, &admin, payload).await?;
+    Ok(ok(outcome))
+}
+
+/// Extract multiple worksheet tabs from an uploaded Excel workbook into separate imports and optionally publish them at once (admin only).
+#[utoipa::path(
+    post,
+    path = "/api/v1/imports/{id}/extract-worksheets",
+    tag = "imports",
+    params(("id" = Uuid, Path, description = "Parent Import UUID")),
+    request_body = ExtractWorksheetsRequest,
+    responses(
+        (status = 200, description = "Extracted worksheet imports and optional publish outcomes", body = ExtractWorksheetsResponse),
+        (status = 422, description = "Invalid worksheet selection", body = crate::shared::ErrorResponse)
+    )
+)]
+pub async fn extract_worksheets(
+    State(state): State<AppState>,
+    ctx: ClientContext,
+    RequireAdmin(admin): RequireAdmin,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(payload): ApiJson<ExtractWorksheetsRequest>,
+) -> AppResult<ApiResponse<ExtractWorksheetsResponse>> {
+    let outcome = service::extract_worksheets(&state, &ctx, &admin, id, payload).await?;
     Ok(ok(outcome))
 }
 

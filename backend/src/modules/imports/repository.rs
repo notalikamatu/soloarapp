@@ -73,7 +73,10 @@ fn escape_like_pattern(input: &str) -> String {
 pub struct BatchContextRow {
     pub batch_id: Uuid,
     pub auction_id: Uuid,
+    pub auction_title: String,
+    pub access_scope: String,
     pub auction_status: String,
+    pub batch_name: String,
     pub batch_status: String,
 }
 
@@ -86,7 +89,10 @@ pub async fn find_batch_context_in_tx(
         SELECT
             b.id AS batch_id,
             b.auction_id,
+            a.title AS auction_title,
+            a.access_scope,
             a.status AS auction_status,
+            b.batch_name,
             b.status AS batch_status
         FROM auction_batches b
         INNER JOIN auctions a ON a.id = b.auction_id

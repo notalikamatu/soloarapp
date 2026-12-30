@@ -3,10 +3,12 @@
 import * as React from "react";
 import { useSearchParams } from "next/navigation";
 import {
+  AlertCircle,
   AlertTriangle,
   Award,
   CheckCircle2,
   Download,
+  FileSpreadsheet,
   RefreshCw,
   Search,
   Trophy,
@@ -31,11 +33,13 @@ import { PageSkeleton } from "@/components/ui/page-skeleton";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
+import { getErrorMessage } from "@/lib/api";
 import { auctionsApi } from "@/lib/auctions";
 import { exportsApi } from "@/lib/exports";
 import { resultsApi } from "@/lib/results";
 import type { PaginationMeta } from "@/types/api";
 import type {
+  AuctionBatchRecord,
   AuctionRecord,
   AuctionResultRecord,
   CustomerWinnerSummary,
@@ -67,27 +71,51 @@ const OUTCOME_BADGES: Partial<
   pending: { label: "Needs review", variant: "warning" },
 };
 
+interface WonFileMatchOutcome {
+  filename: string;
+  status: "matched" | "failed";
+  result?: MatchVerizonWonResult;
+  error?: string;
+}
+
+function parseMoney(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const num = Number.parseFloat(raw);
+  return Number.isFinite(num) ? num : 0;
+}
+
 function AdminResultsConsole() {
   const searchParams = useSearchParams();
   const { toast } = useToast();
 
   const initialAuctionId = searchParams.get("auction_id") ?? "";
+  const initialBatchId = searchParams.get("batch_id") ?? "";
 
   const [auctions, setAuctions] = React.useState<AuctionRecord[]>([]);
   const [selectedAuctionId, setSelectedAuctionId] =
     React.useState(initialAuctionId);
+  const [batches, setBatches] = React.useState<AuctionBatchRecord[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = React.useState(initialBatchId);
+  const [batchesResolvedAuctionId, setBatchesResolvedAuctionId] =
+    React.useState("");
   const [auctionExports, setAuctionExports] = React.useState<ExportRecord[]>(
     [],
   );
   const [selectedExportId, setSelectedExportId] = React.useState("");
   const [isLoadingInitial, setIsLoadingInitial] = React.useState(true);
 
-  // Upload Verizon Won Bids state
-  const [wonFile, setWonFile] = React.useState<File | null>(null);
+  // Upload Verizon Won Bids state (supports one or multiple files at once)
+  const [wonFiles, setWonFiles] = React.useState<File[]>([]);
   const [isMatching, setIsMatching] = React.useState(false);
+  const [matchProgress, setMatchProgress] = React.useState<{
+    current: number;
+    total: number;
+    filename: string;
+  } | null>(null);
   const [matchError, setMatchError] = React.useState<unknown>(null);
-  const [lastMatch, setLastMatch] =
-    React.useState<MatchVerizonWonResult | null>(null);
+  const [lastMatchOutcomes, setLastMatchOutcomes] = React.useState<
+    WonFileMatchOutcome[]
+  >([]);
 
   // Per-customer winners breakdown
   const [winners, setWinners] = React.useState<CustomerWinnerSummary[]>([]);
@@ -111,17 +139,29 @@ function AdminResultsConsole() {
   const [winnersResolvedKey, setWinnersResolvedKey] = React.useState("");
   const [resultsResolvedKey, setResultsResolvedKey] = React.useState("");
 
-  const winnersRequestKey = selectedAuctionId
-    ? `${selectedAuctionId}:${reloadTick}`
+  const batchesReady =
+    Boolean(selectedAuctionId) &&
+    batchesResolvedAuctionId === selectedAuctionId;
+  const isLoadingBatches = Boolean(selectedAuctionId) && !batchesReady;
+  const selectedBatch = React.useMemo(
+    () => batches.find((b) => b.id === selectedBatchId) ?? null,
+    [batches, selectedBatchId],
+  );
+  const hasScopedBatch = batchesReady && Boolean(selectedBatchId);
+
+  const winnersRequestKey = hasScopedBatch
+    ? `${selectedAuctionId}:${selectedBatchId}:${reloadTick}`
     : "";
   const isLoadingWinners =
-    Boolean(winnersRequestKey) && winnersResolvedKey !== winnersRequestKey;
+    isLoadingBatches ||
+    (Boolean(winnersRequestKey) && winnersResolvedKey !== winnersRequestKey);
 
-  const resultsRequestKey = selectedAuctionId
-    ? `${selectedAuctionId}:${customerFilter}:${outcomeFilter}:${debouncedSearch}:${page}:${reloadTick}`
+  const resultsRequestKey = hasScopedBatch
+    ? `${selectedAuctionId}:${selectedBatchId}:${customerFilter}:${outcomeFilter}:${debouncedSearch}:${page}:${reloadTick}`
     : "";
   const isLoadingResults =
-    Boolean(resultsRequestKey) && resultsResolvedKey !== resultsRequestKey;
+    isLoadingBatches ||
+    (Boolean(resultsRequestKey) && resultsResolvedKey !== resultsRequestKey);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -152,14 +192,48 @@ function AdminResultsConsole() {
     return () => controller.abort();
   }, []);
 
-  // Load saved aggregated exports (winner snapshots) for selected auction
+  // Load batches for selected auction
   React.useEffect(() => {
     if (!selectedAuctionId) return;
+    const controller = new AbortController();
+    const auctionId = selectedAuctionId;
+    auctionsApi
+      .listBatches(auctionId, controller.signal)
+      .then((res) => {
+        setBatches(res.data);
+        setSelectedBatchId((prev) => {
+          if (prev && res.data.some((b) => b.id === prev)) return prev;
+          return (
+            res.data.find((b) => b.status === "published")?.id ??
+            res.data.find((b) => b.status === "closed")?.id ??
+            res.data[0]?.id ??
+            ""
+          );
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBatches([]);
+          setSelectedBatchId("");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBatchesResolvedAuctionId(auctionId);
+        }
+      });
+    return () => controller.abort();
+  }, [selectedAuctionId, reloadTick]);
+
+  // Load saved aggregated exports (winner snapshots) strictly for selected auction + batch
+  React.useEffect(() => {
+    if (!selectedAuctionId || !selectedBatchId || !batchesReady) return;
     const controller = new AbortController();
     exportsApi
       .list(
         {
           auction_id: selectedAuctionId,
+          auction_batch_id: selectedBatchId,
           per_page: 50,
         },
         controller.signal,
@@ -167,17 +241,23 @@ function AdminResultsConsole() {
       .then((res) => {
         setAuctionExports(res.data.filter((e) => e.snapshot_count > 0));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!controller.signal.aborted) setAuctionExports([]);
+      });
     return () => controller.abort();
-  }, [selectedAuctionId, reloadTick]);
+  }, [selectedAuctionId, selectedBatchId, batchesReady, reloadTick]);
 
-  // Load grouped winning customers for auction
+  // Load grouped winning customers strictly for chosen batch
   React.useEffect(() => {
-    if (!selectedAuctionId || !winnersRequestKey) return;
+    if (!selectedAuctionId || !selectedBatchId || !winnersRequestKey) return;
     const controller = new AbortController();
     const requestKey = winnersRequestKey;
     resultsApi
-      .listAuctionWinners(selectedAuctionId, controller.signal)
+      .listAuctionWinners(
+        selectedAuctionId,
+        selectedBatchId,
+        controller.signal,
+      )
       .then((res) => setWinners(res.data))
       .catch(() => {
         if (!controller.signal.aborted) setWinners([]);
@@ -186,17 +266,18 @@ function AdminResultsConsole() {
         if (!controller.signal.aborted) setWinnersResolvedKey(requestKey);
       });
     return () => controller.abort();
-  }, [selectedAuctionId, winnersRequestKey]);
+  }, [selectedAuctionId, selectedBatchId, winnersRequestKey]);
 
-  // Load paginated results table
+  // Load paginated results table strictly for chosen batch
   React.useEffect(() => {
-    if (!selectedAuctionId || !resultsRequestKey) return;
+    if (!selectedAuctionId || !selectedBatchId || !resultsRequestKey) return;
     const controller = new AbortController();
     const requestKey = resultsRequestKey;
     resultsApi
       .list(
         {
           auction_id: selectedAuctionId,
+          auction_batch_id: selectedBatchId,
           customer_id: customerFilter || undefined,
           outcome_status: outcomeFilter,
           search: debouncedSearch || undefined,
@@ -221,6 +302,7 @@ function AdminResultsConsole() {
     return () => controller.abort();
   }, [
     selectedAuctionId,
+    selectedBatchId,
     customerFilter,
     outcomeFilter,
     debouncedSearch,
@@ -228,28 +310,148 @@ function AdminResultsConsole() {
     resultsRequestKey,
   ]);
 
+  const aggregatedMatch = React.useMemo(() => {
+    if (lastMatchOutcomes.length === 0) return null;
+    const succeeded = lastMatchOutcomes.filter(
+      (item): item is WonFileMatchOutcome & { result: MatchVerizonWonResult } =>
+        item.status === "matched" && Boolean(item.result),
+    );
+    const failed = lastMatchOutcomes.filter((item) => item.status === "failed");
+
+    let matchedWon = 0;
+    let lost = 0;
+    let notAwarded = 0;
+    let review = 0;
+    let unmatched = 0;
+    let wonValue = 0;
+    let verizonCost = 0;
+    let deductionAddedBack = 0;
+    const unmatchedSamples: {
+      filename: string;
+      row_number: number;
+      listing_id: string | null;
+    }[] = [];
+
+    for (const item of succeeded) {
+      const r = item.result;
+      matchedWon += r.matched_won_count;
+      lost += r.lost_count;
+      notAwarded += r.not_awarded_count;
+      review += r.review_count;
+      unmatched += r.unmatched_count;
+      wonValue += parseMoney(r.total_won_value);
+      verizonCost += parseMoney(r.total_verizon_cost);
+      deductionAddedBack += parseMoney(r.total_deduction_added_back);
+      for (const u of r.unmatched_rows) {
+        if (unmatchedSamples.length < 10) {
+          unmatchedSamples.push({
+            filename: r.uploaded_filename,
+            row_number: u.row_number,
+            listing_id: u.listing_id,
+          });
+        }
+      }
+    }
+
+    return {
+      totalFiles: lastMatchOutcomes.length,
+      succeededCount: succeeded.length,
+      failedCount: failed.length,
+      matchedWon,
+      lost,
+      notAwarded,
+      review,
+      unmatched,
+      wonValue,
+      verizonCost,
+      deductionAddedBack,
+      unmatchedSamples,
+      outcomes: lastMatchOutcomes,
+    };
+  }, [lastMatchOutcomes]);
+
   async function handleMatchWonBids(event: React.FormEvent) {
     event.preventDefault();
-    if (!selectedAuctionId || !wonFile) return;
+    if (!selectedAuctionId || !selectedBatchId || wonFiles.length === 0) return;
+
     setMatchError(null);
     setIsMatching(true);
+    setLastMatchOutcomes([]);
+
+    const outcomes: WonFileMatchOutcome[] = [];
+    const failedFiles: File[] = [];
+    let totalMatchedWon = 0;
+    let totalWonValue = 0;
+    let latestWinnerCount = 0;
+
     try {
-      const res = await resultsApi.matchVerizonWonBids({
-        auction_id: selectedAuctionId,
-        file: wonFile,
-        export_id: selectedExportId || undefined,
-      });
-      setLastMatch(res.data);
-      setWonFile(null);
-      setReloadTick((t) => t + 1);
-      toast({
-        variant: "success",
-        title: `Matched ${res.data.matched_won_count} won listing(s)`,
-        description: `Identified ${res.data.winners_by_customer.length} winning customer(s) totaling ${formatUsd(res.data.total_won_value)}.`,
-      });
-    } catch (err) {
-      setMatchError(err);
+      for (let i = 0; i < wonFiles.length; i++) {
+        const file = wonFiles[i];
+        setMatchProgress({
+          current: i + 1,
+          total: wonFiles.length,
+          filename: file.name,
+        });
+        try {
+          const res = await resultsApi.matchVerizonWonBids({
+            auction_id: selectedAuctionId,
+            auction_batch_id: selectedBatchId,
+            file,
+            export_id: selectedExportId || undefined,
+          });
+          outcomes.push({
+            filename: res.data.uploaded_filename,
+            status: "matched",
+            result: res.data,
+          });
+          totalMatchedWon += res.data.matched_won_count;
+          totalWonValue += parseMoney(res.data.total_won_value);
+          latestWinnerCount = res.data.winners_by_customer.length;
+        } catch (err) {
+          failedFiles.push(file);
+          outcomes.push({
+            filename: file.name,
+            status: "failed",
+            error: getErrorMessage(err),
+          });
+          if (wonFiles.length === 1) {
+            setMatchError(err);
+          }
+        }
+      }
+
+      setLastMatchOutcomes(outcomes);
+      setWonFiles(failedFiles);
+
+      const succeededCount = outcomes.length - failedFiles.length;
+      if (succeededCount > 0) {
+        setReloadTick((t) => t + 1);
+      }
+
+      if (failedFiles.length === 0) {
+        toast({
+          variant: "success",
+          title:
+            succeededCount === 1
+              ? `Matched ${totalMatchedWon} won listing(s)`
+              : `Matched ${totalMatchedWon} won listing(s) across ${succeededCount} files`,
+          description: `Identified ${latestWinnerCount} winning customer(s) totaling ${formatUsd(totalWonValue)}.`,
+        });
+      } else if (succeededCount > 0) {
+        toast({
+          variant: "warning",
+          title: `Processed ${succeededCount} of ${outcomes.length} win files`,
+          description: `${failedFiles.length} file(s) failed and remain queued below for review.`,
+        });
+      } else if (wonFiles.length > 1) {
+        toast({
+          variant: "destructive",
+          title: `Could not match ${failedFiles.length} win file(s)`,
+          description: "Review the error shown for each file below.",
+        });
+      }
     } finally {
+      setMatchProgress(null);
       setIsMatching(false);
     }
   }
@@ -265,7 +467,7 @@ function AdminResultsConsole() {
         description="Upload Verizon's returned Won-Bids file to automatically match every won Listing Id against your permanent highest-bid snapshots, identify individual customer winners, and export per-customer winner sheets."
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            {selectedAuctionId && winners.length > 0 ? (
+            {selectedAuctionId && selectedBatchId && winners.length > 0 ? (
               <>
                 <Button
                   type="button"
@@ -278,6 +480,7 @@ function AdminResultsConsole() {
                       "xlsx",
                       undefined,
                       "internal",
+                      selectedBatchId,
                     )
                   }
                 >
@@ -295,6 +498,7 @@ function AdminResultsConsole() {
                       "xlsx",
                       undefined,
                       "customer",
+                      selectedBatchId,
                     )
                   }
                 >
@@ -321,20 +525,20 @@ function AdminResultsConsole() {
           <Trophy className="h-4 w-4 text-primary" />
           <div>
             <h2 className="text-base font-semibold text-foreground">
-              Match Verizon Returned Won-Bids File
+              Match Verizon Returned Won-Bids Files
             </h2>
             <p className="text-xs text-muted-foreground">
-              Upload Verizon&apos;s won lots spreadsheet (containing{" "}
+              Upload one or multiple Verizon won lots spreadsheets (containing{" "}
               <code className="font-mono">Listing Id</code> and optional won
-              price). Winners are resolved from your locked highest-bid
-              snapshots.
+              price). Each file is reconciled against your locked highest-bid
+              snapshots in the chosen batch.
             </p>
           </div>
         </div>
 
         {matchError ? <ApiErrorBanner error={matchError} /> : null}
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <FormField id="results-auction" label="Target Auction" required>
             <Select
               id="results-auction"
@@ -347,6 +551,8 @@ function AdminResultsConsole() {
               }))}
               onValueChange={(next) => {
                 if (next === selectedAuctionId) return;
+                setBatches([]);
+                setSelectedBatchId("");
                 setAuctionExports([]);
                 setWinners([]);
                 setResults([]);
@@ -354,7 +560,48 @@ function AdminResultsConsole() {
                 setSelectedAuctionId(next);
                 setSelectedExportId("");
                 setCustomerFilter("");
-                setLastMatch(null);
+                setWonFiles([]);
+                setLastMatchOutcomes([]);
+                setMatchError(null);
+                setPage(1);
+              }}
+            />
+          </FormField>
+
+          <FormField
+            id="results-batch"
+            label="Target Batch"
+            required
+            hint="Won-bids matching, winners, invoices, and results run strictly on this batch."
+          >
+            <Select
+              id="results-batch"
+              value={selectedBatchId}
+              disabled={!selectedAuctionId || isLoadingBatches || batches.length === 0}
+              placeholder={
+                isLoadingBatches
+                  ? "Loading batches…"
+                  : batches.length === 0
+                    ? "No batches in this auction"
+                    : "Select batch…"
+              }
+              options={batches.map((b) => ({
+                value: b.id,
+                label: b.batch_name,
+                description: `${b.status.toUpperCase()} · ${b.item_count.toLocaleString()} lots${b.batch_date ? ` · ${b.batch_date}` : ""}`,
+              }))}
+              onValueChange={(next) => {
+                if (next === selectedBatchId) return;
+                setAuctionExports([]);
+                setWinners([]);
+                setResults([]);
+                setPagination(undefined);
+                setSelectedBatchId(next);
+                setSelectedExportId("");
+                setCustomerFilter("");
+                setWonFiles([]);
+                setLastMatchOutcomes([]);
+                setMatchError(null);
                 setPage(1);
               }}
             />
@@ -364,7 +611,7 @@ function AdminResultsConsole() {
             id="results-snapshot"
             label="Highest-Bid Snapshot Reference"
             optional
-            hint="Defaults automatically to the latest saved highest-bid snapshot per Listing Id."
+            hint="Defaults automatically to the latest saved snapshot in the chosen batch."
           >
             <Select
               id="results-snapshot"
@@ -387,114 +634,211 @@ function AdminResultsConsole() {
 
         <FileDropzone
           id="verizon-won-dropzone"
-          file={wonFile}
-          onFileChange={(f) => {
-            setWonFile(f);
+          multiple
+          files={wonFiles}
+          onFilesChange={(nextFiles) => {
+            setWonFiles(nextFiles);
             setMatchError(null);
           }}
-          disabled={isMatching}
-          title="Drop Verizon's returned Won-Bids Excel or CSV file"
-          subtitle="Matches Listing Id against saved highest-bid snapshots and records winning customers"
+          disabled={isMatching || !selectedBatchId}
+          title="Drop one or multiple Verizon returned Won-Bids Excel or CSV files"
+          subtitle={
+            selectedBatch
+              ? `Matches Listing Id across all uploaded files strictly against batch “${selectedBatch.batch_name}”`
+              : "Matches Listing Id against saved highest-bid snapshots and records winning customers"
+          }
         />
 
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {matchProgress ? (
+            <p className="text-xs font-medium text-muted-foreground tabular-nums">
+              Processing file {matchProgress.current} of {matchProgress.total}:{" "}
+              <span className="font-mono text-foreground">
+                {matchProgress.filename}
+              </span>
+            </p>
+          ) : (
+            <span />
+          )}
           <Button
             type="submit"
             isLoading={isMatching}
-            loadingText="Matching Verizon winners…"
-            disabled={!selectedAuctionId || !wonFile}
+            loadingText={
+              matchProgress
+                ? `Matching ${matchProgress.current}/${matchProgress.total}…`
+                : "Matching Verizon winners…"
+            }
+            disabled={
+              !selectedAuctionId || !selectedBatchId || wonFiles.length === 0
+            }
             leftIcon={<Upload className="h-4 w-4" />}
           >
-            Match Winners Automatically
+            {wonFiles.length > 1
+              ? `Match Winners Across ${wonFiles.length} Files`
+              : "Match Winners Automatically"}
           </Button>
         </div>
 
-        {/* Immediate Match Summary Banner */}
-        {lastMatch ? (
-          <div className="space-y-3 bg-card p-4 text-xs">
+        {/* Immediate Multi-File Match Summary Banner */}
+        {aggregatedMatch ? (
+          <div className="space-y-4 bg-card p-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold text-foreground">
-                <CheckCircle2 className="h-4 w-4 text-success" />
-                <span>Reconciled {lastMatch.uploaded_filename}</span>
+                {aggregatedMatch.failedCount === 0 ? (
+                  <CheckCircle2 className="h-4 w-4 text-success" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 text-warning" />
+                )}
+                <span>
+                  {aggregatedMatch.totalFiles === 1
+                    ? `Reconciled ${aggregatedMatch.outcomes[0].filename}`
+                    : `Reconciled ${aggregatedMatch.succeededCount} of ${aggregatedMatch.totalFiles} Verizon win files`}
+                </span>
               </div>
               <Badge variant="success">
-                Total Won Value: {formatUsd(lastMatch.total_won_value)}
+                Total Won Value: {formatUsd(aggregatedMatch.wonValue)}
               </Badge>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Matched Won
-                </p>
-                <p className="mt-0.5 text-base font-bold tabular-nums text-success">
-                  {lastMatch.matched_won_count}
-                </p>
+            {aggregatedMatch.succeededCount > 0 ? (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Matched Won
+                  </p>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-success">
+                    {aggregatedMatch.matchedWon}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Lost to a higher bid
+                  </p>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-foreground">
+                    {aggregatedMatch.lost}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Newly missing from file
+                  </p>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-foreground">
+                    {aggregatedMatch.notAwarded}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Needs review
+                  </p>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-warning">
+                    {aggregatedMatch.review}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Verizon Award Cost
+                  </p>
+                  <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-foreground">
+                    {formatUsd(aggregatedMatch.verizonCost)}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Commission Added Back
+                  </p>
+                  <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-success">
+                    +{formatUsd(aggregatedMatch.deductionAddedBack)}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Bidders Pay
+                  </p>
+                  <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-primary">
+                    {formatUsd(aggregatedMatch.wonValue)}
+                  </p>
+                </div>
+                <div className="bg-muted p-2.5">
+                  <p className="text-[10px] uppercase text-muted-foreground">
+                    Unmatched IDs
+                  </p>
+                  <p className="mt-0.5 text-base font-bold tabular-nums text-destructive">
+                    {aggregatedMatch.unmatched}
+                  </p>
+                </div>
               </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Lost to a higher bid
-                </p>
-                <p className="mt-0.5 text-base font-bold tabular-nums text-foreground">
-                  {lastMatch.lost_count}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Newly missing from file
-                </p>
-                <p className="mt-0.5 text-base font-bold tabular-nums text-foreground">
-                  {lastMatch.not_awarded_count}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Needs review
-                </p>
-                <p className="mt-0.5 text-base font-bold tabular-nums text-warning">
-                  {lastMatch.review_count}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Verizon Award Cost
-                </p>
-                <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-foreground">
-                  {formatUsd(lastMatch.total_verizon_cost)}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Commission Added Back
-                </p>
-                <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-success">
-                  +{formatUsd(lastMatch.total_deduction_added_back)}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Bidders Pay
-                </p>
-                <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-primary">
-                  {formatUsd(lastMatch.total_won_value)}
-                </p>
-              </div>
-              <div className="bg-muted p-2.5">
-                <p className="text-[10px] uppercase text-muted-foreground">
-                  Unmatched IDs
-                </p>
-                <p className="mt-0.5 text-base font-bold tabular-nums text-destructive">
-                  {lastMatch.unmatched_count}
-                </p>
-              </div>
-            </div>
+            ) : null}
 
-            {lastMatch.review_count > 0 ? (
+            {/* Per-file reconciliation breakdown */}
+            {aggregatedMatch.totalFiles > 1 || aggregatedMatch.failedCount > 0 ? (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Per-File Results
+                </p>
+                <div className="space-y-1.5">
+                  {aggregatedMatch.outcomes.map((item, idx) => (
+                    <div
+                      key={`${item.filename}-${idx}`}
+                      className={`flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between ${
+                        item.status === "failed"
+                          ? "bg-destructive-soft"
+                          : "bg-muted"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {item.status === "failed" ? (
+                          <AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
+                        ) : (
+                          <FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate font-mono font-semibold text-foreground">
+                            {item.filename}
+                          </p>
+                          {item.error ? (
+                            <p className="text-destructive">{item.error}</p>
+                          ) : null}
+                        </div>
+                      </div>
+                      {item.result ? (
+                        <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                          <Badge variant="success">
+                            {item.result.matched_won_count} won
+                          </Badge>
+                          <Badge variant="secondary">
+                            {item.result.lost_count +
+                              item.result.not_awarded_count}{" "}
+                            lost
+                          </Badge>
+                          {item.result.review_count > 0 ? (
+                            <Badge variant="warning">
+                              {item.result.review_count} review
+                            </Badge>
+                          ) : null}
+                          {item.result.unmatched_count > 0 ? (
+                            <Badge variant="destructive">
+                              {item.result.unmatched_count} unmatched
+                            </Badge>
+                          ) : null}
+                          <span className="font-mono font-semibold text-primary">
+                            {formatUsd(item.result.total_won_value)}
+                          </span>
+                        </div>
+                      ) : (
+                        <Badge variant="destructive">Failed</Badge>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {aggregatedMatch.review > 0 ? (
               <Alert variant="warning">
                 <AlertTitle className="flex items-center gap-1.5">
                   <AlertTriangle className="h-4 w-4" />
                   <span>
-                    {lastMatch.review_count} lot(s) came back below your price
+                    {aggregatedMatch.review} lot(s) came back below your price
                   </span>
                 </AlertTitle>
                 <AlertDescription>
@@ -504,20 +848,24 @@ function AdminResultsConsole() {
               </Alert>
             ) : null}
 
-            {lastMatch.unmatched_rows.length > 0 ? (
+            {aggregatedMatch.unmatchedSamples.length > 0 ? (
               <Alert variant="warning">
                 <AlertTitle className="flex items-center gap-1.5">
                   <AlertTriangle className="h-4 w-4" />
                   <span>
-                    {lastMatch.unmatched_rows.length} Unmatched Listing ID(s)
+                    {aggregatedMatch.unmatched} Unmatched Listing ID(s)
                   </span>
                 </AlertTitle>
                 <AlertDescription>
-                  {lastMatch.unmatched_rows
+                  {aggregatedMatch.unmatchedSamples
                     .slice(0, 6)
-                    .map((u) => `Row #${u.row_number} (${u.listing_id ?? "blank"})`)
+                    .map((u) =>
+                      aggregatedMatch.totalFiles > 1
+                        ? `${u.filename} Row #${u.row_number} (${u.listing_id ?? "blank"})`
+                        : `Row #${u.row_number} (${u.listing_id ?? "blank"})`,
+                    )
                     .join(", ")}
-                  {lastMatch.unmatched_rows.length > 6 ? "…" : ""}
+                  {aggregatedMatch.unmatched > 6 ? "…" : ""}
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -643,6 +991,7 @@ function AdminResultsConsole() {
                             "xlsx",
                             w.customer_id,
                             "customer",
+                            selectedBatchId || undefined,
                           )
                         }
                       >
@@ -660,6 +1009,7 @@ function AdminResultsConsole() {
                             "csv",
                             w.customer_id,
                             "customer",
+                            selectedBatchId || undefined,
                           )
                         }
                       >
@@ -674,9 +1024,10 @@ function AdminResultsConsole() {
         </SmoothReveal>
       </section>
 
-      {selectedAuctionId ? (
+      {selectedAuctionId && selectedBatchId ? (
         <AwardInvoicesPanel
           auctionId={selectedAuctionId}
+          auctionBatchId={selectedBatchId}
           reloadTick={reloadTick}
         />
       ) : null}
@@ -716,7 +1067,7 @@ function AdminResultsConsole() {
                 sanitizer="search"
                 clearable
                 leftAddon={<Search className="h-3.5 w-3.5" />}
-                placeholder="Search Listing Id, username, description…"
+                placeholder="Search Listing Id, Sales Customer, description…"
                 onValueChange={setSearchInput}
               />
             </div>
@@ -733,23 +1084,26 @@ function AdminResultsConsole() {
           emptyTitle="No matched results to display"
           emptyDescription="Reconciled Verizon won listings will appear here."
         >
-          <table className="w-full min-w-[1040px] text-left text-xs">
+          <table className="w-full min-w-[1140px] text-left text-xs">
             <thead>
-              <tr className="bg-secondary text-[11px] uppercase tracking-wider text-muted-foreground">
-                <th className="px-3 py-3">File</th>
-                <th className="px-3 py-3">Listing Id</th>
-                <th className="px-3 py-3">Description</th>
-                <th className="px-3 py-3">Disp.</th>
-                <th className="px-3 py-3 text-right">Qty</th>
-                <th className="px-3 py-3">Result</th>
-                <th className="px-3 py-3">Bidder</th>
-                <th className="px-3 py-3 text-right">Verizon Award</th>
-                <th className="px-3 py-3 text-right">Added Back</th>
-                <th className="bg-primary-soft px-3 py-3 text-right text-primary">
-                  Customer Price
+              <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                <th className="whitespace-nowrap px-3 py-3">Listing Id</th>
+                <th className="whitespace-nowrap px-3 py-3">OEM</th>
+                <th className="whitespace-nowrap px-3 py-3">SKU</th>
+                <th className="whitespace-nowrap px-3 py-3">Description</th>
+                <th className="whitespace-nowrap px-3 py-3">Disposition</th>
+                <th className="whitespace-nowrap px-3 py-3 text-right">
+                  Quantity
                 </th>
-                <th className="px-3 py-3 text-right">Customer Total</th>
-                <th className="px-3 py-3 text-right">Commission</th>
+                <th className="whitespace-nowrap bg-primary-soft px-3 py-3 text-right text-primary">
+                  Unit_Offer_Price
+                </th>
+                <th className="whitespace-nowrap px-3 py-3">Code</th>
+                <th className="whitespace-nowrap px-3 py-3">Sales Customer</th>
+                <th className="whitespace-nowrap px-3 py-3">Result</th>
+                <th className="whitespace-nowrap px-3 py-3 text-right">
+                  Commission
+                </th>
                 <th className="px-3 py-3" aria-label="Edit" />
               </tr>
             </thead>
@@ -759,11 +1113,21 @@ function AdminResultsConsole() {
                   key={row.id}
                   className={idx % 2 === 0 ? "bg-card" : "bg-muted"}
                 >
-                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
-                    {row.original_filename ?? "—"}
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    <p className="font-mono font-semibold text-foreground">
+                      {row.source_item_id}
+                    </p>
+                    {row.original_filename ? (
+                      <p className="font-mono text-[10px] text-muted-foreground">
+                        {row.original_filename}
+                      </p>
+                    ) : null}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-foreground">
-                    {row.source_item_id}
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    {row.cells["OEM"] ?? row.category ?? "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                    {row.cells["SKU"] ?? "—"}
                   </td>
                   <td
                     className="max-w-[200px] truncate px-3 py-2.5"
@@ -777,21 +1141,31 @@ function AdminResultsConsole() {
                   <td className="px-3 py-2.5 text-right font-mono tabular-nums">
                     {row.quantity}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5">
-                    <Badge
-                      variant={
-                        OUTCOME_BADGES[row.outcome_status]?.variant ??
-                        "secondary"
-                      }
-                    >
-                      {OUTCOME_BADGES[row.outcome_status]?.label ??
-                        row.outcome_status}
-                    </Badge>
+                  <td className="whitespace-nowrap bg-primary-soft px-3 py-2.5 text-right font-mono tabular-nums">
+                    <p className="font-bold text-primary">
+                      {formatUsd(row.final_price)}
+                    </p>
+                    {row.applied_deduction &&
+                    Number.parseFloat(row.applied_deduction) > 0 ? (
+                      <p className="text-[10px] text-muted-foreground">
+                        Award {formatUsd(row.verizon_award_price)} ·{" "}
+                        <span className="text-success">
+                          +{formatUsd(row.applied_deduction)}
+                        </span>
+                      </p>
+                    ) : row.extended_total ? (
+                      <p className="text-[10px] text-muted-foreground">
+                        Total {formatUsd(row.extended_total)}
+                      </p>
+                    ) : null}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-muted-foreground">
+                    {row.cells["Code"]?.trim() || "N/A"}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5">
                     {row.winning_username ? (
                       <div>
-                        <p className="font-mono font-semibold text-primary">
+                        <p className="font-mono font-semibold text-foreground">
                           {row.winning_username}
                         </p>
                         {row.winning_full_name ? (
@@ -804,20 +1178,16 @@ function AdminResultsConsole() {
                       <span className="text-muted-foreground">Unassigned</span>
                     )}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-muted-foreground">
-                    {formatUsd(row.verizon_award_price)}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-success">
-                    {row.applied_deduction &&
-                    Number.parseFloat(row.applied_deduction) > 0
-                      ? `+${formatUsd(row.applied_deduction)}`
-                      : "—"}
-                  </td>
-                  <td className="whitespace-nowrap bg-primary-soft px-3 py-2.5 text-right font-mono font-bold tabular-nums text-primary">
-                    {formatUsd(row.final_price)}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-foreground">
-                    {formatUsd(row.extended_total)}
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    <Badge
+                      variant={
+                        OUTCOME_BADGES[row.outcome_status]?.variant ??
+                        "secondary"
+                      }
+                    >
+                      {OUTCOME_BADGES[row.outcome_status]?.label ??
+                        row.outcome_status}
+                    </Badge>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-success">
                     {row.margin_total && Number.parseFloat(row.margin_total) > 0

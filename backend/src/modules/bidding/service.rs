@@ -12,7 +12,7 @@ use crate::modules::audit::{actions, service as audit_service, AuditEvent};
 use crate::modules::auth::service::sanitize_text;
 use crate::modules::auth::{AuthenticatedUser, ClientContext};
 use crate::modules::bidders::naming;
-use crate::modules::exports::workbooks::bid_sheet_table;
+use crate::modules::exports::workbooks::{wess_table_named, LotFacts, WessLine};
 use crate::modules::imports::dto::DownloadFilePayload;
 use crate::modules::imports::model::ColumnMapping;
 use crate::modules::imports::parser::{
@@ -387,6 +387,24 @@ fn ensure_bidding_open(auction: &AuctionBiddingContextRow) -> AppResult<()> {
     Ok(())
 }
 
+/// Customers may only place, draft, import, revise, or withdraw bids on the auction's newest batch.
+fn ensure_newest_batch_for_customer(
+    newest_batch_id: Option<Uuid>,
+    target_batch_id: Uuid,
+) -> AppResult<()> {
+    if newest_batch_id != Some(target_batch_id) {
+        return Err(AppError::validation_fields(
+            "Customers can only bid on the newest batch. Previous batches are automatically closed.",
+            vec![FieldError::with_code(
+                "auction_batch_id",
+                "BATCH_NOT_NEWEST",
+                "Switch to the newest batch to enter or update offers",
+            )],
+        ));
+    }
+    Ok(())
+}
+
 fn submitted_file_row_to_response(row: CustomerSubmittedFileRow) -> CustomerSubmittedFileResponse {
     let stem = original_filename_stem(&row.original_filename);
     let sale_code = row
@@ -417,18 +435,44 @@ fn submitted_file_row_to_response(row: CustomerSubmittedFileRow) -> CustomerSubm
     }
 }
 
-/// List all published Verizon bid sheets in an auction for the authenticated customer.
+/// List all published Verizon bid sheets in an auction (optionally filtered to one batch) for the authenticated customer.
 pub async fn list_auction_bid_sheets(
     state: &AppState,
     auth: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<AuctionBidSheetsResponse> {
     let auction = repository::find_accessible_auction(&state.db, auction_id, auth)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
-    let (bidding_open, bidding_closed_reason) = evaluate_bidding_window(&auction);
-    let rows = repository::list_customer_bid_sheets(&state.db, auction_id, auth.user_id).await?;
+    let (mut bidding_open, mut bidding_closed_reason) = evaluate_bidding_window(&auction);
+    let newest_batch_id = repository::find_newest_batch_id(&state.db, auction_id).await?;
+    if bidding_open {
+        if let Some(batch_id) = auction_batch_id {
+            if newest_batch_id != Some(batch_id) {
+                bidding_open = false;
+                bidding_closed_reason = Some(
+                    "This is a previous batch and is closed for bidding. Customers can only bid on the newest batch."
+                        .to_string(),
+                );
+            } else {
+                let status = repository::find_batch_status(&state.db, auction_id, batch_id).await?;
+                if status.as_deref() != Some("published") {
+                    bidding_open = false;
+                    bidding_closed_reason = Some(match status.as_deref() {
+                        Some("closed") => "This batch has been closed for bidding.".to_string(),
+                        Some("archived") => "This batch has been archived.".to_string(),
+                        _ => "This batch is not currently open for bidding.".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let rows =
+        repository::list_customer_bid_sheets(&state.db, auction_id, auth.user_id, auction_batch_id)
+            .await?;
 
     let mut total_draft_count = 0_i64;
     let mut total_submitted_count = 0_i64;
@@ -472,6 +516,7 @@ pub async fn list_auction_bid_sheets(
         auction_id: auction.id,
         auction_title: auction.title,
         auction_status: auction.status,
+        newest_batch_id,
         opens_at: auction.opens_at,
         closes_at: auction.closes_at,
         bidding_open,
@@ -520,6 +565,14 @@ pub async fn list_bid_sheet_rows(
         .into_iter()
         .map(|row| {
             let cells = json_value_to_cell_map(&row.raw_row_data);
+            let lot = LotFacts::from_row(
+                &row.source_item_id,
+                row.quantity,
+                &row.raw_row_data,
+                row.category.as_deref(),
+                row.grade.as_deref(),
+                row.description.as_deref(),
+            );
             let effective_dec = row.draft_amount.or(row.submitted_amount);
             let line_total = effective_dec.map(|p| format_money(p * Decimal::from(row.quantity)));
             let submitted_status = row
@@ -536,9 +589,11 @@ pub async fn list_bid_sheet_rows(
                 auction_item_id: row.auction_item_id,
                 source_item_id: row.source_item_id,
                 source_row_number: row.source_row_number,
-                category: row.category,
-                grade: row.grade,
-                description: row.description,
+                category: if lot.oem.is_empty() { row.category } else { Some(lot.oem) },
+                sku: if lot.sku.is_empty() { None } else { Some(lot.sku) },
+                grade: if lot.disposition.is_empty() { row.grade } else { Some(lot.disposition) },
+                description: if lot.description.is_empty() { row.description } else { Some(lot.description) },
+                code: if lot.code.is_empty() { "N/A".to_string() } else { lot.code },
                 quantity: row.quantity,
                 availability_status: row.availability_status,
                 cells,
@@ -593,6 +648,15 @@ pub async fn save_sheet_drafts(
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
     ensure_bidding_open(&auction)?;
+
+    let newest_batch_id = repository::find_newest_batch_id_in_tx(&mut tx, auction_id).await?;
+    let sheet_meta = repository::find_bid_sheet_meta(&state.db, import_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Bid sheet was not found"))?;
+    if sheet_meta.auction_id != auction_id {
+        return Err(AppError::not_found("Bid sheet does not belong to this auction"));
+    }
+    ensure_newest_batch_for_customer(newest_batch_id, sheet_meta.auction_batch_id)?;
 
     let mut parsed_upserts: Vec<(Uuid, Decimal)> = Vec::new();
     let mut clears: Vec<Uuid> = Vec::new();
@@ -704,6 +768,8 @@ pub async fn import_customer_prices_from_file(
     if sheet_meta.auction_id != auction_id {
         return Err(AppError::not_found("Bid sheet does not belong to this auction"));
     }
+    let newest_batch_id = repository::find_newest_batch_id(&state.db, auction_id).await?;
+    ensure_newest_batch_for_customer(newest_batch_id, sheet_meta.auction_batch_id)?;
 
     let safe_name = sanitize_upload_filename(&original_filename);
     let format =
@@ -868,6 +934,7 @@ pub async fn submit_sheet_bids(
         ctx,
         customer,
         sheet_meta.auction_id,
+        Some(sheet_meta.auction_batch_id),
         Some(vec![import_id]),
         Some(import_id),
         BidSubmissionType::Individual,
@@ -879,7 +946,7 @@ pub async fn submit_sheet_bids(
     .await
 }
 
-/// Atomically bulk-submit a customer's offers across MULTIPLE or ALL Verizon bid files in an auction.
+/// Atomically bulk-submit a customer's offers across MULTIPLE or ALL Verizon bid files in an auction (or chosen batch).
 pub async fn submit_bulk_bids(
     state: &AppState,
     ctx: &ClientContext,
@@ -901,6 +968,7 @@ pub async fn submit_bulk_bids(
         ctx,
         customer,
         payload.auction_id,
+        payload.auction_batch_id,
         target_imports,
         single_import_id,
         BidSubmissionType::Bulk,
@@ -918,6 +986,7 @@ async fn execute_bid_submission(
     ctx: &ClientContext,
     customer: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     filter_import_ids: Option<Vec<Uuid>>,
     header_import_id: Option<Uuid>,
     submission_type: BidSubmissionType,
@@ -963,6 +1032,12 @@ async fn execute_bid_submission(
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
     ensure_bidding_open(&auction)?;
 
+    let newest_batch_id = repository::find_newest_batch_id_in_tx(&mut tx, auction_id).await?;
+    if let Some(requested_batch) = auction_batch_id {
+        ensure_newest_batch_for_customer(newest_batch_id, requested_batch)?;
+    }
+    let effective_batch_id = auction_batch_id.or(newest_batch_id);
+
     if let Some(key) = cleaned_idempotency.as_deref() {
         if repository::find_bid_by_idempotency_key_in_tx(&mut tx, customer.user_id, key)
             .await?
@@ -974,11 +1049,12 @@ async fn execute_bid_submission(
         }
     }
 
-    // Collect pending saved drafts for the targeted sheet(s)
+    // Collect pending saved drafts strictly for the newest batch
     let pending_drafts = repository::list_pending_drafts_in_tx(
         &mut tx,
         customer.user_id,
         auction_id,
+        effective_batch_id,
         filter_import_ids.as_deref(),
     )
     .await?;
@@ -994,6 +1070,7 @@ async fn execute_bid_submission(
 
     let mut offers_by_item: BTreeMap<Uuid, CandidateOffer> = BTreeMap::new();
     for draft in pending_drafts {
+        ensure_newest_batch_for_customer(newest_batch_id, draft.auction_batch_id)?;
         if draft.availability_status != "published" || draft.batch_status != "published" {
             return Err(AppError::validation_fields(
                 format!(
@@ -1035,6 +1112,22 @@ async fn execute_bid_submission(
         // Load original filenames for any explicit item's import
         let mut import_name_cache: HashMap<Uuid, String> = HashMap::new();
         for item in target_items {
+            ensure_newest_batch_for_customer(newest_batch_id, item.auction_batch_id)?;
+            if let Some(batch_id) = auction_batch_id {
+                if item.auction_batch_id != batch_id {
+                    return Err(AppError::validation_fields(
+                        format!(
+                            "Listing '{}' does not belong to the selected batch",
+                            item.source_item_id
+                        ),
+                        vec![FieldError::with_code(
+                            "auction_batch_id",
+                            "BATCH_MISMATCH",
+                            "All submitted items must belong to the chosen batch",
+                        )],
+                    ));
+                }
+            }
             if item.availability_status != "published" || item.batch_status != "published" {
                 return Err(AppError::validation_fields(
                     format!("Listing '{}' is not currently open for bidding", item.source_item_id),
@@ -1369,6 +1462,24 @@ pub async fn withdraw_bid_item(
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
     ensure_bidding_open(&auction)?;
 
+    let newest_batch_id =
+        repository::find_newest_batch_id_in_tx(&mut tx, existing.auction_id).await?;
+    if let Some((item_batch_id, batch_status, avail_status)) =
+        repository::find_item_batch_context_in_tx(&mut tx, existing.auction_item_id).await?
+    {
+        ensure_newest_batch_for_customer(newest_batch_id, item_batch_id)?;
+        if batch_status != "published" || avail_status != "published" {
+            return Err(AppError::validation_fields(
+                "This batch is closed and bids can no longer be withdrawn",
+                vec![FieldError::with_code(
+                    "bid_item_id",
+                    "BATCH_CLOSED",
+                    "Bids in closed batches are permanently locked",
+                )],
+            ));
+        }
+    }
+
     repository::withdraw_bid_item_in_tx(&mut tx, bid_item_id).await?;
     repository::delete_draft_in_tx(&mut tx, customer.user_id, existing.auction_item_id).await?;
 
@@ -1399,10 +1510,15 @@ pub async fn list_my_submitted_files(
     state: &AppState,
     customer: &AuthenticatedUser,
     auction_id: Option<Uuid>,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<CustomerSubmittedFileResponse>> {
-    let rows =
-        repository::list_customer_submitted_files(&state.db, Some(customer.user_id), auction_id)
-            .await?;
+    let rows = repository::list_customer_submitted_files(
+        &state.db,
+        Some(customer.user_id),
+        auction_id,
+        auction_batch_id,
+    )
+    .await?;
     Ok(rows.into_iter().map(submitted_file_row_to_response).collect())
 }
 
@@ -1425,6 +1541,14 @@ pub async fn list_my_bids(
         .map(|row| {
             let status = BidItemStatus::from_str(&row.status).unwrap_or(BidItemStatus::Submitted);
             let line_total = format_money(row.amount * Decimal::from(row.quantity));
+            let lot = LotFacts::from_row(
+                &row.source_item_id,
+                row.quantity,
+                &row.raw_row_data,
+                row.category.as_deref(),
+                row.grade.as_deref(),
+                row.description.as_deref(),
+            );
             MyBidItemResponse {
                 bid_item_id: row.bid_item_id,
                 bid_id: row.bid_id,
@@ -1435,9 +1559,11 @@ pub async fn list_my_bids(
                 original_filename: row.original_filename,
                 auction_item_id: row.auction_item_id,
                 source_item_id: row.source_item_id,
-                category: row.category,
-                grade: row.grade,
-                description: row.description,
+                category: if lot.oem.is_empty() { row.category } else { Some(lot.oem) },
+                sku: if lot.sku.is_empty() { None } else { Some(lot.sku) },
+                grade: if lot.disposition.is_empty() { row.grade } else { Some(lot.disposition) },
+                description: if lot.description.is_empty() { row.description } else { Some(lot.description) },
+                code: if lot.code.is_empty() { "N/A".to_string() } else { lot.code },
                 quantity: row.quantity,
                 unit_offer_price: format_money(row.amount),
                 line_total,
@@ -1523,21 +1649,29 @@ pub async fn download_customer_bid_file(
     .await?;
 
     let sale_code = meta.sale_code();
-    let mapping: ColumnMapping = serde_json::from_value(meta.column_mapping).unwrap_or_default();
-    let offer_col = mapping.effective_offer_price_column().to_string();
-
-    let table_rows: Vec<_> = rows
+    let lines: Vec<WessLine> = rows
         .iter()
-        .map(|row| (json_value_to_cell_map(&row.raw_row_data), row.amount))
+        .map(|row| WessLine {
+            lot: LotFacts::from_row(
+                &row.source_item_id,
+                row.quantity,
+                &row.raw_row_data,
+                None,
+                None,
+                None,
+            ),
+            unit_price: row.amount,
+            sales_customer: if row.amount.is_some() {
+                row.submitted_username
+                    .clone()
+                    .unwrap_or_else(|| username.clone())
+            } else {
+                String::new()
+            },
+        })
         .collect();
-    let table = bid_sheet_table(
-        &sale_code,
-        &json_value_to_string_vec(&meta.working_headers),
-        mapping.source_item_id.as_deref().unwrap_or("Listing Id"),
-        &offer_col,
-        &table_rows,
-    );
-    let row_count = table_rows.len();
+    let row_count = lines.len();
+    let table = wess_table_named(&sale_code, &lines, &[]);
 
     let normalized_format = match query.format.as_deref().map(str::trim) {
         Some(f) if f.eq_ignore_ascii_case("csv") => "csv",
@@ -1588,26 +1722,40 @@ pub async fn download_customer_bid_file(
     })
 }
 
-/// Admin overview of all bid sheets, auction KPIs, and every individual customer bid file.
+/// Admin overview of all bid sheets, auction KPIs, and every individual customer bid file (optionally scoped to one batch).
 pub async fn get_admin_auction_bid_overview(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<AdminAuctionBidOverviewResponse> {
     let auction = repository::find_accessible_auction(&state.db, auction_id, admin)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
-    let summary = repository::fetch_admin_auction_bid_overview(&state.db, auction_id).await?;
-    let sheet_rows = repository::list_admin_bid_sheet_summaries(&state.db, auction_id).await?;
-    let customer_file_rows =
-        repository::list_customer_submitted_files(&state.db, None, Some(auction_id)).await?;
+    let summary =
+        repository::fetch_admin_auction_bid_overview(&state.db, auction_id, auction_batch_id)
+            .await?;
+    let sheet_rows =
+        repository::list_admin_bid_sheet_summaries(&state.db, auction_id, auction_batch_id).await?;
+    let customer_file_rows = repository::list_customer_submitted_files(
+        &state.db,
+        None,
+        Some(auction_id),
+        auction_batch_id,
+    )
+    .await?;
     let deduction_map = load_auction_deduction_map(state, auction_id).await?;
 
-    // Compute exact adjusted net totals, margins, and Option A skipped counts across all priced lots
-    let priced_rows =
-        repository::fetch_all_aggregated_bids_for_export(&state.db, auction_id, None, false)
-            .await?;
+    // Compute exact adjusted net totals, margins, and Option A skipped counts across all priced lots in scope
+    let priced_rows = repository::fetch_all_aggregated_bids_for_export(
+        &state.db,
+        auction_id,
+        auction_batch_id,
+        None,
+        false,
+    )
+    .await?;
 
     struct SheetDeductTotals {
         adjusted_total: Decimal,
@@ -1703,6 +1851,7 @@ pub async fn get_admin_auction_bid_overview(
 
     Ok(AdminAuctionBidOverviewResponse {
         auction_id: auction.id,
+        auction_batch_id,
         auction_title: auction.title,
         auction_status: auction.status,
         total_sheets: summary.total_sheets,
@@ -1747,6 +1896,14 @@ pub async fn list_admin_aggregated_bids(
         .into_iter()
         .map(|row| {
             let cells = json_value_to_cell_map(&row.raw_row_data);
+            let lot = LotFacts::from_row(
+                &row.source_item_id,
+                row.quantity,
+                &row.raw_row_data,
+                row.category.as_deref(),
+                row.grade.as_deref(),
+                row.description.as_deref(),
+            );
             let qty = Decimal::from(row.quantity);
             let extended_total = row
                 .winning_unit_price
@@ -1794,9 +1951,11 @@ pub async fn list_admin_aggregated_bids(
                 original_stem,
                 source_item_id: row.source_item_id,
                 source_row_number: row.source_row_number,
-                category: row.category,
-                grade: row.grade,
-                description: row.description,
+                category: if lot.oem.is_empty() { row.category } else { Some(lot.oem) },
+                sku: if lot.sku.is_empty() { None } else { Some(lot.sku) },
+                grade: if lot.disposition.is_empty() { row.grade } else { Some(lot.disposition) },
+                description: if lot.description.is_empty() { row.description } else { Some(lot.description) },
+                code: if lot.code.is_empty() { "N/A".to_string() } else { lot.code },
                 quantity: row.quantity,
                 cells,
                 winning_bid_item_id: row.winning_bid_item_id,
@@ -1836,11 +1995,12 @@ pub async fn list_admin_aggregated_bids(
     ))
 }
 
-/// Fetch an auction's active invisible deduction configuration (Global + Per-File).
+/// Fetch an auction's (or chosen batch's) active invisible deduction configuration (Global + Per-File + Per-Bidder).
 pub async fn get_auction_deductions(
     state: &AppState,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<AuctionDeductionsResponse> {
     let _auction = repository::find_accessible_auction(&state.db, auction_id, admin)
         .await?
@@ -1854,8 +2014,8 @@ pub async fn get_auction_deductions(
         .collect();
 
     let (winner_rule, winner_rule_affected_lots) =
-        repository::fetch_winner_rule(&state.db, auction_id).await?;
-    let bidders = repository::list_auction_bidders(&state.db, auction_id)
+        repository::fetch_winner_rule(&state.db, auction_id, auction_batch_id).await?;
+    let bidders = repository::list_auction_bidders(&state.db, auction_id, auction_batch_id)
         .await?
         .into_iter()
         .map(|(customer_id, label, is_offline)| BidderDeductionResponse {
@@ -1865,7 +2025,8 @@ pub async fn get_auction_deductions(
             override_amount: map.per_customer.get(&customer_id).copied().map(format_money),
         })
         .collect();
-    let sheets = repository::list_admin_bid_sheet_summaries(&state.db, auction_id).await?;
+    let sheets =
+        repository::list_admin_bid_sheet_summaries(&state.db, auction_id, auction_batch_id).await?;
     let files = sheets
         .into_iter()
         .map(|s| {
@@ -2006,17 +2167,31 @@ pub async fn update_auction_deductions(
         .map(|s| sanitize_text(s, 500))
         .filter(|s| !s.is_empty());
 
+    let scoped_batch_id = payload.auction_batch_id;
+    let touched_customer_ids: Option<Vec<Uuid>> = payload
+        .customer_deductions
+        .as_ref()
+        .map(|list| list.iter().map(|item| item.customer_id).collect());
+
     let mut tx = database::begin_tx(&state.db).await?;
-    let valid_imports =
-        repository::list_published_import_ids_for_auction_in_tx(&mut tx, auction_id).await?;
+    let valid_imports = repository::list_published_import_ids_for_auction_in_tx(
+        &mut tx,
+        auction_id,
+        scoped_batch_id,
+    )
+    .await?;
     for &(imp_id, _) in &parsed_files {
         if !valid_imports.contains(&imp_id) {
             return Err(AppError::validation_fields(
-                "One or more bid files do not belong to this auction",
+                if scoped_batch_id.is_some() {
+                    "One or more bid files do not belong to the selected batch"
+                } else {
+                    "One or more bid files do not belong to this auction"
+                },
                 vec![FieldError::with_code(
                     "file_deductions",
                     "INVALID_IMPORT_ID",
-                    "Per-file deductions can only target published bid sheets in this auction",
+                    "Per-file deductions can only target published bid sheets in scope",
                 )],
             ));
         }
@@ -2040,9 +2215,11 @@ pub async fn update_auction_deductions(
     repository::replace_auction_deductions_in_tx(
         &mut tx,
         auction_id,
+        scoped_batch_id,
         global_deduction,
         &parsed_files,
         parsed_customers.as_deref(),
+        touched_customer_ids.as_deref(),
         cleaned_notes.as_deref(),
         admin.user_id,
     )
@@ -2059,6 +2236,7 @@ pub async fn update_auction_deductions(
                 Some(ctx.request_id.clone()),
             )
             .metadata(json!({
+                "auction_batch_id": scoped_batch_id,
                 "global_deduction": global_deduction.map(format_money),
                 "per_file_count": parsed_files.len(),
                 "per_file_overrides": parsed_files
@@ -2077,22 +2255,24 @@ pub async fn update_auction_deductions(
 
     tx.commit().await?;
 
-    get_auction_deductions(state, admin, auction_id).await
+    get_auction_deductions(state, admin, auction_id, scoped_batch_id).await
 }
 
-/// Clear all invisible deductions for an auction back to `$0.00`.
+/// Clear all invisible deductions for an auction (or scoped to a batch) back to `$0.00`.
 pub async fn clear_auction_deductions(
     state: &AppState,
     ctx: &ClientContext,
     admin: &AuthenticatedUser,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<AuctionDeductionsResponse> {
     let _auction = repository::find_accessible_auction(&state.db, auction_id, admin)
         .await?
         .ok_or_else(|| AppError::not_found("Auction was not found"))?;
 
     let mut tx = database::begin_tx(&state.db).await?;
-    let removed = repository::clear_auction_deductions_in_tx(&mut tx, auction_id).await?;
+    let removed =
+        repository::clear_auction_deductions_in_tx(&mut tx, auction_id, auction_batch_id).await?;
 
     audit_service::record_in_tx(
         &mut tx,
@@ -2105,6 +2285,7 @@ pub async fn clear_auction_deductions(
                 Some(ctx.request_id.clone()),
             )
             .metadata(json!({
+                "auction_batch_id": auction_batch_id,
                 "cleared": true,
                 "cleared_rules_count": removed,
             })),
@@ -2113,7 +2294,7 @@ pub async fn clear_auction_deductions(
 
     tx.commit().await?;
 
-    get_auction_deductions(state, admin, auction_id).await
+    get_auction_deductions(state, admin, auction_id, auction_batch_id).await
 }
 
 /// Admin preview of one individual customer's bid sheet for a specific Verizon file.

@@ -200,6 +200,7 @@ async fn auction_endpoints_reject_unauthenticated_requests_with_401() {
     let pool = database::create_lazy_pool(&settings.database).expect("lazy pool");
     let app = build_router(AppState::new(pool, settings));
     let sample_id = Uuid::new_v4();
+    let sample_batch_id = Uuid::new_v4();
 
     for (method, uri) in [
         (Method::GET, "/api/v1/auctions".to_string()),
@@ -210,7 +211,22 @@ async fn auction_endpoints_reject_unauthenticated_requests_with_401() {
         (Method::POST, format!("/api/v1/auctions/{sample_id}/close")),
         (Method::POST, format!("/api/v1/auctions/{sample_id}/archive")),
         (Method::GET, format!("/api/v1/auctions/{sample_id}/batches")),
+        (
+            Method::POST,
+            format!("/api/v1/auctions/{sample_id}/batches/{sample_batch_id}/close"),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/auctions/{sample_id}/batches/{sample_batch_id}/reopen"),
+        ),
         (Method::GET, format!("/api/v1/auctions/{sample_id}/access")),
+        (Method::GET, "/api/v1/notifications".to_string()),
+        (Method::GET, "/api/v1/notifications/unread-count".to_string()),
+        (
+            Method::POST,
+            format!("/api/v1/notifications/{sample_id}/read"),
+        ),
+        (Method::POST, "/api/v1/notifications/read-all".to_string()),
     ] {
         let res = app
             .clone()

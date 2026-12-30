@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use serde_json::{json, Value};
@@ -6,20 +6,25 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::config::database::{self, DbTransaction};
+use crate::modules::auctions::repository as auctions_repo;
 use crate::modules::audit::{actions, service as audit_service, AuditEvent};
 use crate::modules::bidders::{naming, repository as bidders_repo};
 use crate::modules::exports::workbooks::bid_sheet_table;
 use crate::modules::auth::service::sanitize_text;
 use crate::modules::auth::{AuthenticatedUser, ClientContext};
+use crate::modules::notifications::{
+    service as notification_service, BatchNotificationEvent,
+};
 use crate::shared::{AppError, AppResult, FieldError, FileStorage, PaginationMeta};
 
 use super::dto::{
-    AddColumnRequest, AddRowRequest, ColumnMappingTemplateResponse, ConfirmImportRequest,
+    AddColumnRequest, AddRowRequest, BulkConfirmImportItemOutcome, BulkConfirmImportsRequest,
+    BulkConfirmImportsResponse, ColumnMappingTemplateResponse, ConfirmImportRequest,
     ConfirmImportResponse, CreateColumnMappingTemplateRequest, DownloadFilePayload, ExportFormat,
-    ExportImportQuery, ExportVersion, ImportGridRowResponse, ImportPreviewItemResponse,
-    ImportResponse, ImportRowErrorResponse, ListImportErrorsQuery, ListImportRowsQuery,
-    ListImportsQuery, RenameColumnRequest, UpdateColumnMappingRequest, UpdateRowRequest,
-    UpdateWorksheetRequest,
+    ExportImportQuery, ExportVersion, ExtractWorksheetsRequest, ExtractWorksheetsResponse,
+    ImportGridRowResponse, ImportPreviewItemResponse, ImportResponse, ImportRowErrorResponse,
+    ListImportErrorsQuery, ListImportRowsQuery, ListImportsQuery, RenameColumnRequest,
+    UpdateColumnMappingRequest, UpdateRowRequest, UpdateWorksheetRequest,
 };
 use super::model::{
     ColumnMapping, ColumnMappingTemplateRow, ImportGridRow, ImportRowErrorRecord, ImportRowRecord,
@@ -1384,12 +1389,77 @@ pub async fn confirm_import(
     )
     .await?;
 
+    let mut email_dispatches = Vec::new();
+    if can_publish_now && matches!(batch_ctx.batch_status.as_str(), "draft" | "ready_for_review") {
+        let (other_closed, other_closed_items, other_locked_bids) =
+            auctions_repo::close_other_published_batches_in_tx(
+                &mut tx,
+                batch_ctx.auction_id,
+                existing.auction_batch_id,
+            )
+            .await?;
+
+        for (closed_id, closed_name) in &other_closed {
+            audit_service::record_in_tx(
+                &mut tx,
+                AuditEvent::new(actions::BATCH_CLOSED, "auction_batch")
+                    .actor(Some(admin.user_id))
+                    .entity_id(Some(*closed_id))
+                    .request_context(
+                        ctx.ip_address.clone(),
+                        ctx.user_agent.clone(),
+                        Some(ctx.request_id.clone()),
+                    )
+                    .metadata(json!({
+                        "auction_id": batch_ctx.auction_id,
+                        "batch_name": closed_name,
+                        "reason": "auto_closed_by_import_publish",
+                        "superseded_by_batch_id": existing.auction_batch_id,
+                        "superseded_by_batch_name": batch_ctx.batch_name,
+                        "closed_items": other_closed_items,
+                        "locked_bids": other_locked_bids,
+                    })),
+            )
+            .await?;
+
+            if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+                &mut tx,
+                batch_ctx.auction_id,
+                &batch_ctx.auction_title,
+                &batch_ctx.access_scope,
+                *closed_id,
+                closed_name,
+                BatchNotificationEvent::Closed,
+            )
+            .await?
+            {
+                email_dispatches.push(dispatch);
+            }
+        }
+    }
+
     let batch_published = repository::promote_batch_status_after_import_in_tx(
         &mut tx,
         existing.auction_batch_id,
         can_publish_now,
     )
     .await?;
+
+    if batch_published {
+        if let Some(dispatch) = notification_service::enqueue_batch_status_notifications_in_tx(
+            &mut tx,
+            batch_ctx.auction_id,
+            &batch_ctx.auction_title,
+            &batch_ctx.access_scope,
+            existing.auction_batch_id,
+            &batch_ctx.batch_name,
+            BatchNotificationEvent::Opened,
+        )
+        .await?
+        {
+            email_dispatches.push(dispatch);
+        }
+    }
 
     repository::mark_import_published_in_tx(&mut tx, import_id, admin.user_id).await?;
 
@@ -1417,6 +1487,7 @@ pub async fn confirm_import(
     .await?;
 
     tx.commit().await?;
+    notification_service::dispatch_batch_emails(state, email_dispatches);
 
     let updated_import = get_import(state, import_id).await?;
     let message = if can_publish_now {
@@ -1434,6 +1505,344 @@ pub async fn confirm_import(
         imported_items,
         skipped_error_rows,
         batch_published,
+        message,
+    })
+}
+
+fn client_safe_error_message(err: &AppError) -> String {
+    match err {
+        AppError::Validation { message, .. }
+        | AppError::BadRequest(message)
+        | AppError::Conflict(message)
+        | AppError::NotFound(message)
+        | AppError::Forbidden(message)
+        | AppError::PayloadTooLarge(message)
+        | AppError::UnsupportedMediaType(message) => message.clone(),
+        _ => "Failed to publish this sheet due to an internal error".to_string(),
+    }
+}
+
+/// Confirm and publish multiple selected import workspaces sequentially, returning per-sheet outcomes.
+pub async fn bulk_confirm_imports(
+    state: &AppState,
+    ctx: &ClientContext,
+    admin: &AuthenticatedUser,
+    payload: BulkConfirmImportsRequest,
+) -> AppResult<BulkConfirmImportsResponse> {
+    let mut seen = HashSet::new();
+    let unique_ids: Vec<Uuid> = payload
+        .import_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    if unique_ids.is_empty() {
+        return Err(AppError::validation_fields(
+            "Select at least one import file or sheet to publish",
+            vec![FieldError::with_code(
+                "import_ids",
+                "REQUIRED",
+                "Choose one or more draft/review imports to publish",
+            )],
+        ));
+    }
+
+    if unique_ids.len() > 100 {
+        return Err(AppError::validation_fields(
+            "You can publish at most 100 import sheets in a single batch",
+            vec![FieldError::with_code(
+                "import_ids",
+                "MAX_EXCEEDED",
+                "Select 100 or fewer imports at a time",
+            )],
+        ));
+    }
+
+    let mut published_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut total_imported_items = 0u64;
+    let mut total_skipped_error_rows = 0u64;
+    let mut results = Vec::with_capacity(unique_ids.len());
+
+    for import_id in unique_ids {
+        let meta = repository::find_import_by_id(&state.db, import_id)
+            .await
+            .ok()
+            .flatten();
+
+        match confirm_import(
+            state,
+            ctx,
+            admin,
+            import_id,
+            ConfirmImportRequest {
+                skip_error_rows: payload.skip_error_rows,
+                publish_immediately: payload.publish_immediately,
+            },
+        )
+        .await
+        {
+            Ok(outcome) => {
+                published_count += 1;
+                total_imported_items += outcome.imported_items;
+                total_skipped_error_rows += outcome.skipped_error_rows;
+                results.push(BulkConfirmImportItemOutcome {
+                    import_id,
+                    original_filename: Some(outcome.import.original_filename),
+                    worksheet_name: outcome.import.worksheet_name,
+                    success: true,
+                    imported_items: outcome.imported_items,
+                    skipped_error_rows: outcome.skipped_error_rows,
+                    batch_published: outcome.batch_published,
+                    message: outcome.message,
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                results.push(BulkConfirmImportItemOutcome {
+                    import_id,
+                    original_filename: meta.as_ref().map(|m| m.original_filename.clone()),
+                    worksheet_name: meta.and_then(|m| m.worksheet_name),
+                    success: false,
+                    imported_items: 0,
+                    skipped_error_rows: 0,
+                    batch_published: false,
+                    message: client_safe_error_message(&err),
+                });
+            }
+        }
+    }
+
+    let total_requested = results.len();
+    let message = if failed_count == 0 {
+        format!(
+            "Published {published_count} sheet{} ({total_imported_items} inventory item{}).",
+            if published_count == 1 { "" } else { "s" },
+            if total_imported_items == 1 { "" } else { "s" }
+        )
+    } else if published_count > 0 {
+        format!(
+            "Published {published_count} of {total_requested} sheets ({total_imported_items} item{}); {failed_count} sheet{} need attention.",
+            if total_imported_items == 1 { "" } else { "s" },
+            if failed_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "None of the {total_requested} selected sheet{} could be published. Review the errors below.",
+            if total_requested == 1 { "" } else { "s" }
+        )
+    };
+
+    Ok(BulkConfirmImportsResponse {
+        total_requested,
+        published_count,
+        failed_count,
+        total_imported_items,
+        total_skipped_error_rows,
+        results,
+        message,
+    })
+}
+
+/// Extract additional worksheet tabs from an uploaded multi-sheet Excel workbook into separate
+/// import workspaces reusing the same immutable original file, optionally publishing them at a go.
+pub async fn extract_worksheets(
+    state: &AppState,
+    ctx: &ClientContext,
+    admin: &AuthenticatedUser,
+    parent_import_id: Uuid,
+    payload: ExtractWorksheetsRequest,
+) -> AppResult<ExtractWorksheetsResponse> {
+    let parent = repository::find_import_by_id(&state.db, parent_import_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Import job was not found"))?;
+
+    if matches!(parent.auction_status.as_str(), "closed" | "archived")
+        || matches!(parent.batch_status.as_str(), "closed" | "archived")
+    {
+        return Err(AppError::validation_fields(
+            "Target auction or batch is already closed or archived",
+            vec![FieldError::with_code(
+                "status",
+                "TARGET_LOCKED",
+                "Cannot extract worksheets into a closed or archived auction/batch",
+            )],
+        ));
+    }
+
+    let available = json_value_to_string_vec(&parent.available_worksheets);
+    let mut seen = HashSet::new();
+    let requested_sheets: Vec<String> = payload
+        .worksheet_names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    let include_current = payload.include_current_worksheet.unwrap_or(false);
+    let current_sheet_name = parent.worksheet_name.clone();
+
+    let mut additional_sheets = Vec::new();
+    for sheet in &requested_sheets {
+        if !available.iter().any(|candidate| candidate == sheet) {
+            return Err(AppError::validation_fields(
+                format!("Worksheet '{sheet}' does not exist in this workbook"),
+                vec![FieldError::with_code(
+                    "worksheet_names",
+                    "WORKSHEET_NOT_FOUND",
+                    format!("Unknown worksheet '{sheet}'"),
+                )],
+            ));
+        }
+        if current_sheet_name.as_deref() != Some(sheet.as_str()) {
+            additional_sheets.push(sheet.clone());
+        }
+    }
+
+    if additional_sheets.is_empty() && !include_current {
+        return Err(AppError::validation_fields(
+            "Select at least one worksheet to import",
+            vec![FieldError::with_code(
+                "worksheet_names",
+                "REQUIRED",
+                "Choose one or more worksheet tabs from this workbook",
+            )],
+        ));
+    }
+
+    let mut created_imports = Vec::with_capacity(additional_sheets.len());
+
+    if !additional_sheets.is_empty() {
+        let original_bytes = state.storage.get_bytes(&parent.storage_key).await?;
+        let format = detect_and_validate_format(
+            &parent.original_filename,
+            &original_bytes,
+            state.storage.max_upload_bytes(),
+        )?;
+
+        let worksheets_json = parent.available_worksheets.clone();
+
+        for sheet_name in additional_sheets {
+            let bytes_clone = original_bytes.clone();
+            let sheet_clone = sheet_name.clone();
+            let parsed = tokio::task::spawn_blocking(move || {
+                parse_spreadsheet(&bytes_clone, format, Some(&sheet_clone))
+            })
+            .await
+            .map_err(|err| AppError::internal(format!("worksheet parse task panicked: {err}")))??;
+
+            let initial_mapping = suggest_column_mapping(&parsed.headers);
+            let mapping_json = serde_json::to_value(&initial_mapping).map_err(|err| {
+                AppError::internal(format!("failed to serialize column mapping: {err}"))
+            })?;
+            let headers_json = Value::Array(
+                parsed
+                    .headers
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            );
+
+            let mut tx = database::begin_tx(&state.db).await?;
+            let new_import_id = repository::insert_import(
+                &mut tx,
+                parent.auction_batch_id,
+                parent.original_file_id,
+                &parsed.selected_worksheet,
+                &worksheets_json,
+                &headers_json,
+                &headers_json,
+                &mapping_json,
+                false,
+                admin.user_id,
+            )
+            .await?;
+
+            repository::replace_import_rows_in_tx(&mut tx, new_import_id, &parsed.rows).await?;
+
+            let outcome = revalidate_import_in_tx(
+                &mut tx,
+                new_import_id,
+                parent.auction_batch_id,
+                &parsed.headers,
+                &initial_mapping,
+            )
+            .await?;
+
+            audit_service::record_in_tx(
+                &mut tx,
+                AuditEvent::new(actions::IMPORT_UPLOADED, "import")
+                    .actor(Some(admin.user_id))
+                    .entity_id(Some(new_import_id))
+                    .request_context(
+                        ctx.ip_address.clone(),
+                        ctx.user_agent.clone(),
+                        Some(ctx.request_id.clone()),
+                    )
+                    .metadata(json!({
+                        "auction_id": parent.auction_id,
+                        "auction_batch_id": parent.auction_batch_id,
+                        "original_filename": parent.original_filename,
+                        "extracted_from_import_id": parent.id,
+                        "worksheet": parsed.selected_worksheet,
+                        "total_rows": outcome.total_active_rows,
+                        "valid_rows": outcome.valid_rows,
+                        "error_rows": outcome.error_rows,
+                    })),
+            )
+            .await?;
+
+            tx.commit().await?;
+            created_imports.push(get_import(state, new_import_id).await?);
+        }
+    }
+
+    let confirm_immediately = payload.confirm_immediately.unwrap_or(false);
+    let bulk_confirm = if confirm_immediately {
+        let mut to_confirm = Vec::new();
+        if include_current && parent.status != "PUBLISHED" {
+            to_confirm.push(parent.id);
+        }
+        to_confirm.extend(created_imports.iter().map(|imp| imp.id));
+        if to_confirm.is_empty() {
+            None
+        } else {
+            let bulk = bulk_confirm_imports(
+                state,
+                ctx,
+                admin,
+                BulkConfirmImportsRequest {
+                    import_ids: to_confirm,
+                    skip_error_rows: payload.skip_error_rows,
+                    publish_immediately: payload.publish_immediately,
+                },
+            )
+            .await?;
+            // Refresh created_imports statuses after bulk confirmation
+            let mut refreshed = Vec::with_capacity(created_imports.len());
+            for item in created_imports {
+                refreshed.push(get_import(state, item.id).await?);
+            }
+            created_imports = refreshed;
+            Some(bulk)
+        }
+    } else {
+        None
+    };
+
+    let message = match &bulk_confirm {
+        Some(bulk) => bulk.message.clone(),
+        None => format!(
+            "Created {} worksheet import workspace{} from \"{}\".",
+            created_imports.len(),
+            if created_imports.len() == 1 { "" } else { "s" },
+            parent.original_filename
+        ),
+    };
+
+    Ok(ExtractWorksheetsResponse {
+        created_imports,
+        bulk_confirm,
         message,
     })
 }

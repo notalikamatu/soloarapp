@@ -393,6 +393,33 @@ pub async fn close_batch(
     Ok(ok(batch))
 }
 
+/// Reopen a closed batch inside a published auction and notify authorized customers (admin only).
+#[utoipa::path(
+    post,
+    path = "/api/v1/auctions/{id}/batches/{batch_id}/reopen",
+    tag = "auctions",
+    params(
+        ("id" = Uuid, Path, description = "Auction UUID"),
+        ("batch_id" = Uuid, Path, description = "Batch UUID")
+    ),
+    responses(
+        (status = 200, description = "Batch reopened", body = AuctionBatchResponse),
+        (status = 401, description = "Not authenticated", body = crate::shared::ErrorResponse),
+        (status = 403, description = "Administrator privileges or CSRF token required", body = crate::shared::ErrorResponse),
+        (status = 404, description = "Auction or batch not found", body = crate::shared::ErrorResponse),
+        (status = 422, description = "Parent auction not published or invalid transition", body = crate::shared::ErrorResponse)
+    )
+)]
+pub async fn reopen_batch(
+    State(state): State<AppState>,
+    ctx: ClientContext,
+    RequireAdmin(admin): RequireAdmin,
+    ApiPath((id, batch_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<ApiResponse<AuctionBatchResponse>> {
+    let batch = service::reopen_batch(&state, &ctx, &admin, id, batch_id).await?;
+    Ok(ok(batch))
+}
+
 /// Delete an empty draft batch (admin only).
 #[utoipa::path(
     delete,

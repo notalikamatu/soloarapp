@@ -178,6 +178,7 @@ pub const WARNING_ACTIONS: &[&str] = &[
     "auction.closed",
     "auction.archived",
     "batch.closed",
+    "batch.reopened",
     "batch.deleted",
     "export.snapshot_downloaded",
     "audit.exported",

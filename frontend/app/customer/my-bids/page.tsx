@@ -202,9 +202,11 @@ export default function CustomerMyBidsPage() {
               Submitted Bid Files ({files.length})
             </h2>
             <p className="text-xs text-muted-foreground">
-              Each file retains its original Verizon filename with your username
-              and an appended <code className="font-mono">Username</code> column
-              on every bid row.
+              Each file exports with the standard columns (Listing Id, OEM, SKU,
+              Description, Disposition, Quantity,{" "}
+              <code className="font-mono">Unit_Offer_Price</code>,{" "}
+              <code className="font-mono">Code</code>,{" "}
+              <code className="font-mono">Sales Customer</code>).
             </p>
           </div>
         </div>
@@ -392,19 +394,26 @@ export default function CustomerMyBidsPage() {
           emptyTitle="No submitted offers found"
           emptyDescription="Submitted offers across all Verizon sheets will appear here."
         >
-          <table className="w-full min-w-[780px] text-left text-xs">
+          <table className="w-full min-w-[980px] text-left text-xs">
             <thead>
-              <tr className="bg-secondary text-[11px] uppercase tracking-wider text-muted-foreground">
-                <th className="px-3 py-3">File</th>
-                <th className="px-3 py-3">Listing Id</th>
-                <th className="px-3 py-3">Description</th>
-                <th className="px-3 py-3">Disp.</th>
-                <th className="px-3 py-3 text-right">Qty</th>
-                <th className="px-3 py-3 text-right">Unit Offer Price</th>
-                <th className="px-3 py-3 text-right">Line Total</th>
-                <th className="px-3 py-3">Username</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-3 py-3 text-right">Actions</th>
+              <tr className="bg-secondary text-[11px] font-semibold text-muted-foreground">
+                <th className="whitespace-nowrap px-3 py-3">Listing Id</th>
+                <th className="whitespace-nowrap px-3 py-3">OEM</th>
+                <th className="whitespace-nowrap px-3 py-3">SKU</th>
+                <th className="whitespace-nowrap px-3 py-3">Description</th>
+                <th className="whitespace-nowrap px-3 py-3">Disposition</th>
+                <th className="whitespace-nowrap px-3 py-3 text-right">
+                  Quantity
+                </th>
+                <th className="whitespace-nowrap bg-primary-soft px-3 py-3 text-right text-primary">
+                  Unit_Offer_Price
+                </th>
+                <th className="whitespace-nowrap px-3 py-3">Code</th>
+                <th className="whitespace-nowrap px-3 py-3">Sales Customer</th>
+                <th className="whitespace-nowrap px-3 py-3">Status</th>
+                <th className="whitespace-nowrap px-3 py-3 text-right">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -413,11 +422,21 @@ export default function CustomerMyBidsPage() {
                   key={item.bid_item_id}
                   className={idx % 2 === 0 ? "bg-card" : "bg-muted"}
                 >
-                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
-                    {item.original_filename ?? "—"}
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    <p className="font-mono font-semibold text-foreground">
+                      {item.source_item_id}
+                    </p>
+                    {item.original_filename ? (
+                      <p className="font-mono text-[10px] text-muted-foreground">
+                        {item.original_filename}
+                      </p>
+                    ) : null}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-foreground">
-                    {item.source_item_id}
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    {item.category ?? "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                    {item.sku ?? "—"}
                   </td>
                   <td
                     className="max-w-[220px] truncate px-3 py-2.5"
@@ -425,17 +444,24 @@ export default function CustomerMyBidsPage() {
                   >
                     {item.description ?? "—"}
                   </td>
-                  <td className="px-3 py-2.5">{item.grade ?? "—"}</td>
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    {item.grade ?? "—"}
+                  </td>
                   <td className="px-3 py-2.5 text-right font-mono tabular-nums">
                     {item.quantity}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-foreground">
-                    {formatUsd(item.unit_offer_price)}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums text-primary">
-                    {formatUsd(item.line_total)}
+                  <td className="whitespace-nowrap bg-primary-soft px-3 py-2.5 text-right font-mono tabular-nums">
+                    <p className="font-semibold text-primary">
+                      {formatUsd(item.unit_offer_price)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Total {formatUsd(item.line_total)}
+                    </p>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 font-mono text-muted-foreground">
+                    {item.code || "N/A"}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-foreground">
                     {item.submitted_username}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5">

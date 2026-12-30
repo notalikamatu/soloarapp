@@ -81,6 +81,7 @@ function AmountInput({
 
 interface CommissionFormProps {
   auctionId: string;
+  auctionBatchId?: string;
   deductions: AuctionDeductions;
   skippedCount: number;
   onSaved: () => void;
@@ -88,6 +89,7 @@ interface CommissionFormProps {
 
 function CommissionForm({
   auctionId,
+  auctionBatchId,
   deductions,
   skippedCount,
   onSaved,
@@ -135,6 +137,7 @@ function CommissionForm({
     void run(
       () =>
         biddingApi.updateAuctionDeductions(auctionId, {
+          auction_batch_id: auctionBatchId || undefined,
           global_deduction: globalAmount.trim() || null,
           file_deductions: deductions.files.map((f) => ({
             import_id: f.import_id,
@@ -281,7 +284,11 @@ function CommissionForm({
             leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
             onClick={() =>
               void run(
-                () => biddingApi.clearAuctionDeductions(auctionId),
+                () =>
+                  biddingApi.clearAuctionDeductions(
+                    auctionId,
+                    auctionBatchId || undefined,
+                  ),
                 "All commission cleared",
               )
             }
@@ -304,6 +311,7 @@ function CommissionForm({
 
 export interface CommissionPanelProps {
   auctionId: string;
+  auctionBatchId?: string;
   /** Changes whenever bids or rules may have changed. */
   reloadTick: number;
   skippedCount: number;
@@ -313,37 +321,45 @@ export interface CommissionPanelProps {
 /** Commission per unit for everyone, per bidder, and per file, plus the winner rule. */
 export function CommissionPanel({
   auctionId,
+  auctionBatchId,
   reloadTick,
   skippedCount,
   onSaved,
 }: CommissionPanelProps) {
-  const [deductions, setDeductions] = React.useState<AuctionDeductions | null>(
-    null,
-  );
+  const scopeKey = `${auctionId}:${auctionBatchId ?? ""}`;
+  const [state, setState] = React.useState<{
+    scopeKey: string;
+    deductions: AuctionDeductions;
+  } | null>(null);
   const [error, setError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
     const controller = new AbortController();
     biddingApi
-      .getAuctionDeductions(auctionId, controller.signal)
+      .getAuctionDeductions(
+        auctionId,
+        auctionBatchId || undefined,
+        controller.signal,
+      )
       .then((res) => {
         setError(null);
-        setDeductions(res.data);
+        setState({ scopeKey, deductions: res.data });
       })
       .catch((err) => {
         if (!controller.signal.aborted) setError(err);
       });
     return () => controller.abort();
-  }, [auctionId, reloadTick]);
+  }, [auctionId, auctionBatchId, scopeKey, reloadTick]);
 
   if (error) return <ApiErrorBanner error={error} />;
-  if (!deductions || deductions.auction_id !== auctionId) {
+  if (!state || state.scopeKey !== scopeKey) {
     return <Skeleton className="h-64 w-full" />;
   }
 
+  const { deductions } = state;
   // Remount only when saved values change, so other edits on the page keep unsaved input.
   const savedValues = JSON.stringify([
-    deductions.auction_id,
+    scopeKey,
     deductions.global_deduction,
     deductions.files,
     deductions.bidders,
@@ -353,6 +369,7 @@ export function CommissionPanel({
     <CommissionForm
       key={savedValues}
       auctionId={auctionId}
+      auctionBatchId={auctionBatchId}
       deductions={deductions}
       skippedCount={skippedCount}
       onSaved={onSaved}

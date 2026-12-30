@@ -27,8 +27,16 @@ export const biddersApi = {
   ) => api.put<ApiResponse<Bidder>>(`/admin/bidders/${customerId}`, payload),
 
   /** Reads a returned sheet and reports what it contains without saving anything. */
-  previewSheet: (auctionId: string, file: File, importId?: string) => {
+  previewSheet: (
+    auctionId: string,
+    file: File,
+    importId?: string,
+    auctionBatchId?: string,
+  ) => {
     const form = new FormData();
+    if (auctionBatchId) {
+      form.append("auction_batch_id", auctionBatchId);
+    }
     if (importId) {
       form.append("import_id", importId);
     }
@@ -45,12 +53,16 @@ export const biddersApi = {
     params: {
       file: File;
       importId: string;
+      auctionBatchId?: string;
       bidder:
         | { customerId: string }
         | { shortName: string; billToName?: string };
     },
   ) => {
     const form = new FormData();
+    if (params.auctionBatchId) {
+      form.append("auction_batch_id", params.auctionBatchId);
+    }
     form.append("import_id", params.importId);
     if ("customerId" in params.bidder) {
       form.append("customer_id", params.bidder.customerId);
@@ -83,8 +95,13 @@ export const biddersApi = {
       `/admin/auctions/${auctionId}/bid-sheets/${importId}/customers/${customerId}/bids`,
     ),
 
-  listSales: (auctionId: string, signal?: AbortSignal) =>
+  listSales: (
+    auctionId: string,
+    auctionBatchId?: string,
+    signal?: AbortSignal,
+  ) =>
     api.get<ApiResponse<SaleDetails[]>>(`/admin/auctions/${auctionId}/sales`, {
+      query: { auction_batch_id: auctionBatchId || undefined },
       signal,
       cache: "no-store",
     }),

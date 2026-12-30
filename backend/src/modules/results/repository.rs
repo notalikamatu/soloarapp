@@ -25,10 +25,11 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-/// Persist Verizon's returned Won-Bids source file in `original_files` (`file_purpose = 'results_import'`).
+/// Persist Verizon's returned Won-Bids (or offline bid) source file in `original_files`.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_results_original_file_in_tx(
     tx: &mut DbTransaction<'_>,
+    auction_batch_id: Option<Uuid>,
     original_filename: &str,
     content_type: &str,
     byte_size: i64,
@@ -48,10 +49,11 @@ pub async fn insert_results_original_file_in_tx(
             storage_key,
             uploaded_by
         )
-        VALUES (NULL, 'results_import', $1, $2, $3, $4, $5, $6)
+        VALUES ($1, 'results_import', $2, $3, $4, $5, $6, $7)
         RETURNING id
         "#,
     )
+    .bind(auction_batch_id)
     .bind(original_filename)
     .bind(content_type)
     .bind(byte_size)
@@ -63,33 +65,44 @@ pub async fn insert_results_original_file_in_tx(
     Ok(id)
 }
 
-/// Fetch `(auction_item_id, auction_batch_id, import_id)` for every listing in an auction.
+/// Fetch `(auction_item_id, auction_batch_id, import_id)` for every listing in an auction (or chosen batch).
 pub async fn fetch_item_batch_map(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<(Uuid, Uuid, Option<Uuid>)>> {
     let rows = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
         r#"
         SELECT id, auction_batch_id, import_id
         FROM auction_items
         WHERE auction_id = $1
+          AND ($2::UUID IS NULL OR auction_batch_id = $2)
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-/// Listings that already have a current result.
+/// Listings that already have a current result in an auction (or chosen batch).
 pub async fn items_with_results_in_tx(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT auction_item_id FROM auction_results WHERE auction_id = $1 AND is_current = TRUE",
+        r#"
+        SELECT auction_item_id
+        FROM auction_results
+        WHERE auction_id = $1
+          AND ($2::UUID IS NULL OR auction_batch_id = $2)
+          AND is_current = TRUE
+        "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(&mut **tx)
     .await?)
 }
@@ -127,6 +140,7 @@ pub async fn find_result_for_update(
 pub async fn list_invoice_lines(
     pool: &DbPool,
     auction_id: Option<Uuid>,
+    auction_batch_id: Option<Uuid>,
     import_id: Option<Uuid>,
     customer_id: Option<Uuid>,
 ) -> AppResult<Vec<InvoiceLineRow>> {
@@ -160,12 +174,14 @@ pub async fn list_invoice_lines(
         WHERE ar.is_current = TRUE
           AND ar.outcome_status = 'won'
           AND ($1::UUID IS NULL OR ar.auction_id = $1)
-          AND ($2::UUID IS NULL OR imp.id = $2)
-          AND ($3::UUID IS NULL OR u.id = $3)
+          AND ($2::UUID IS NULL OR ar.auction_batch_id = $2)
+          AND ($3::UUID IS NULL OR imp.id = $3)
+          AND ($4::UUID IS NULL OR u.id = $4)
         ORDER BY (ar.result_date AT TIME ZONE a.timezone)::DATE DESC, orig.original_filename, imp.id, LOWER(u.username), u.id, ai.source_row_number
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .bind(import_id)
     .bind(customer_id)
     .fetch_all(pool)
@@ -344,6 +360,10 @@ fn push_results_filters(
         qb.push(" AND ar.auction_id = ");
         qb.push_bind(aid);
     }
+    if let Some(bid) = query.auction_batch_id {
+        qb.push(" AND ar.auction_batch_id = ");
+        qb.push_bind(bid);
+    }
     if let Some(cid) = scoped_customer_id.or(query.customer_id) {
         qb.push(" AND ar.winning_customer_id = ");
         qb.push_bind(cid);
@@ -368,10 +388,11 @@ fn push_results_filters(
     }
 }
 
-/// Grouped per-customer won summary for an auction.
+/// Grouped per-customer won summary for an auction (optionally filtered by batch).
 pub async fn list_auction_customer_winners(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<CustomerWinnerSummaryRow>> {
     let rows = sqlx::query_as::<_, CustomerWinnerSummaryRow>(
         r#"
@@ -400,6 +421,7 @@ pub async fn list_auction_customer_winners(
         JOIN users u ON u.id = ar.winning_customer_id
         LEFT JOIN bidder_profiles bp ON bp.customer_id = u.id
         WHERE ar.auction_id = $1
+          AND ($2::UUID IS NULL OR ar.auction_batch_id = $2)
           AND ar.is_current = TRUE
           AND ar.outcome_status = 'won'
           AND ar.winning_customer_id IS NOT NULL
@@ -408,15 +430,17 @@ pub async fn list_auction_customer_winners(
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-/// Fetch all won results for an auction (optionally filtered to one customer) for file export.
+/// Fetch all won results for an auction (optionally filtered to one batch and/or customer) for file export.
 pub async fn fetch_won_results_for_download(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     customer_id: Option<Uuid>,
 ) -> AppResult<Vec<AuctionResultRecordRow>> {
     let mut qb = QueryBuilder::<Postgres>::new(
@@ -457,6 +481,10 @@ pub async fn fetch_won_results_for_download(
     );
     qb.push_bind(auction_id);
     qb.push(" AND ar.is_current = TRUE AND ar.outcome_status = 'won'");
+    if let Some(bid) = auction_batch_id {
+        qb.push(" AND ar.auction_batch_id = ");
+        qb.push_bind(bid);
+    }
     if let Some(cid) = customer_id {
         qb.push(" AND ar.winning_customer_id = ");
         qb.push_bind(cid);

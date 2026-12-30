@@ -116,6 +116,92 @@ pub async fn find_accessible_auction_in_tx(
     Ok(row)
 }
 
+/// Find the active biddable batch ID in an auction: the currently `published` batch (including
+/// any batch explicitly reopened by an administrator), falling back to the most recently created batch.
+pub async fn find_newest_batch_id(pool: &DbPool, auction_id: Uuid) -> AppResult<Option<Uuid>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM auction_batches
+        WHERE auction_id = $1
+        ORDER BY
+            (status = 'published') DESC,
+            published_at DESC NULLS LAST,
+            created_at DESC,
+            id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(auction_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Find the active biddable batch ID in an auction inside a transaction.
+pub async fn find_newest_batch_id_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_id: Uuid,
+) -> AppResult<Option<Uuid>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM auction_batches
+        WHERE auction_id = $1
+        ORDER BY
+            (status = 'published') DESC,
+            published_at DESC NULLS LAST,
+            created_at DESC,
+            id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(auction_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+/// Fetch a batch's status inside an auction.
+pub async fn find_batch_status(
+    pool: &DbPool,
+    auction_id: Uuid,
+    batch_id: Uuid,
+) -> AppResult<Option<String>> {
+    let status: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT status
+        FROM auction_batches
+        WHERE auction_id = $1
+          AND id = $2
+        "#,
+    )
+    .bind(auction_id)
+    .bind(batch_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(status)
+}
+
+/// Fetch `(auction_batch_id, batch_status, availability_status)` for one auction item inside a transaction.
+pub async fn find_item_batch_context_in_tx(
+    tx: &mut DbTransaction<'_>,
+    auction_item_id: Uuid,
+) -> AppResult<Option<(Uuid, String, String)>> {
+    let row = sqlx::query_as::<_, (Uuid, String, String)>(
+        r#"
+        SELECT ai.auction_batch_id, b.status, ai.availability_status
+        FROM auction_items ai
+        JOIN auction_batches b ON b.id = ai.auction_batch_id
+        WHERE ai.id = $1
+        "#,
+    )
+    .bind(auction_item_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
 /// Fetch sheet metadata (`imports` + `original_files`) for a single bid sheet.
 pub async fn find_bid_sheet_meta(
     pool: &DbPool,
@@ -152,6 +238,7 @@ pub async fn list_customer_bid_sheets(
     pool: &DbPool,
     auction_id: Uuid,
     customer_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<CustomerBidSheetRow>> {
     let rows = sqlx::query_as::<_, CustomerBidSheetRow>(
         r#"
@@ -187,6 +274,7 @@ pub async fn list_customer_bid_sheets(
             ON d.auction_item_id = ai.id
            AND d.customer_id = $2
         WHERE b.auction_id = $1
+          AND ($3::UUID IS NULL OR imp.auction_batch_id = $3)
           AND imp.status = 'PUBLISHED'
           AND b.status IN ('published', 'closed')
         GROUP BY
@@ -205,6 +293,7 @@ pub async fn list_customer_bid_sheets(
     )
     .bind(auction_id)
     .bind(customer_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?;
 
@@ -511,11 +600,12 @@ pub async fn count_sheet_drafts_in_tx(
     Ok(count)
 }
 
-/// Fetch all pending customer drafts for a single sheet or a set of sheets in an auction.
+/// Fetch all pending customer drafts for a single sheet, a chosen batch, or all sheets in an auction.
 pub async fn list_pending_drafts_in_tx(
     tx: &mut DbTransaction<'_>,
     customer_id: Uuid,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     import_ids: Option<&[Uuid]>,
 ) -> AppResult<Vec<PendingDraftRow>> {
     let rows = if let Some(ids) = import_ids {
@@ -524,6 +614,7 @@ pub async fn list_pending_drafts_in_tx(
             SELECT
                 d.id,
                 d.auction_id,
+                ai.auction_batch_id,
                 d.import_id,
                 d.auction_item_id,
                 ai.source_item_id,
@@ -539,12 +630,14 @@ pub async fn list_pending_drafts_in_tx(
             JOIN original_files orig ON orig.id = imp.original_file_id
             WHERE d.customer_id = $1
               AND d.auction_id = $2
-              AND d.import_id = ANY($3)
+              AND ($3::UUID IS NULL OR imp.auction_batch_id = $3)
+              AND d.import_id = ANY($4)
             ORDER BY orig.original_filename ASC, ai.source_row_number ASC
             "#,
         )
         .bind(customer_id)
         .bind(auction_id)
+        .bind(auction_batch_id)
         .bind(ids)
         .fetch_all(&mut **tx)
         .await?
@@ -554,6 +647,7 @@ pub async fn list_pending_drafts_in_tx(
             SELECT
                 d.id,
                 d.auction_id,
+                ai.auction_batch_id,
                 d.import_id,
                 d.auction_item_id,
                 ai.source_item_id,
@@ -569,11 +663,13 @@ pub async fn list_pending_drafts_in_tx(
             JOIN original_files orig ON orig.id = imp.original_file_id
             WHERE d.customer_id = $1
               AND d.auction_id = $2
+              AND ($3::UUID IS NULL OR imp.auction_batch_id = $3)
             ORDER BY orig.original_filename ASC, ai.source_row_number ASC
             "#,
         )
         .bind(customer_id)
         .bind(auction_id)
+        .bind(auction_batch_id)
         .fetch_all(&mut **tx)
         .await?
     };
@@ -892,11 +988,12 @@ pub async fn withdraw_bid_item_in_tx(
     Ok(())
 }
 
-/// List a customer's submitted bid files (across all auctions or one specific auction).
+/// List a customer's submitted bid files (across all auctions, one auction, or one batch).
 pub async fn list_customer_submitted_files(
     pool: &DbPool,
     customer_id: Option<Uuid>,
     auction_id: Option<Uuid>,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<CustomerSubmittedFileRow>> {
     let mut qb = QueryBuilder::<Postgres>::new(
         r#"
@@ -940,6 +1037,10 @@ pub async fn list_customer_submitted_files(
     if let Some(aid) = auction_id {
         qb.push(" AND bi.auction_id = ");
         qb.push_bind(aid);
+    }
+    if let Some(bid) = auction_batch_id {
+        qb.push(" AND imp.auction_batch_id = ");
+        qb.push_bind(bid);
     }
 
     qb.push(
@@ -1008,6 +1109,7 @@ pub async fn list_my_bid_items(
             ai.category,
             ai.grade,
             ai.description,
+            ai.raw_row_data,
             ai.quantity,
             bi.amount,
             bi.status,
@@ -1046,6 +1148,10 @@ fn push_my_bids_filters(qb: &mut QueryBuilder<'_, Postgres>, query: &MyBidsQuery
     if let Some(aid) = query.auction_id {
         qb.push(" AND bi.auction_id = ");
         qb.push_bind(aid);
+    }
+    if let Some(bid) = query.auction_batch_id {
+        qb.push(" AND ai.auction_batch_id = ");
+        qb.push_bind(bid);
     }
     if let Some(imp_id) = query.import_id {
         qb.push(" AND COALESCE(bi.import_id, ai.import_id) = ");
@@ -1174,37 +1280,44 @@ pub async fn find_username_by_id(pool: &DbPool, user_id: Uuid) -> AppResult<Opti
     Ok(username)
 }
 
-/// Admin auction-wide KPI summary across all Verizon sheets.
+/// Admin auction-wide (or batch-scoped) KPI summary across Verizon sheets.
 pub async fn fetch_admin_auction_bid_overview(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<AdminAuctionBidOverviewRow> {
     let row = sqlx::query_as::<_, AdminAuctionBidOverviewRow>(
         r#"
         WITH item_winners AS (
             SELECT
-                auction_item_id,
-                MAX(CASE WHEN rn = 1 THEN amount END) AS winning_price,
+                r.auction_item_id,
+                MAX(CASE WHEN r.rn = 1 THEN r.amount END) AS winning_price,
                 COUNT(*)::BIGINT AS bid_count,
-                COUNT(*) FILTER (WHERE rank_amount = max_rank_amount)::BIGINT AS tied_count
-            FROM ranked_active_bids
-            WHERE auction_id = $1
-            GROUP BY auction_item_id
+                COUNT(*) FILTER (WHERE r.rank_amount = r.max_rank_amount)::BIGINT AS tied_count
+            FROM ranked_active_bids r
+            JOIN auction_items ai_w ON ai_w.id = r.auction_item_id
+            WHERE r.auction_id = $1
+              AND ($2::UUID IS NULL OR ai_w.auction_batch_id = $2)
+            GROUP BY r.auction_item_id
         )
         SELECT
             (
                 SELECT COUNT(DISTINCT imp.id)::BIGINT
                 FROM imports imp
                 JOIN auction_batches b ON b.id = imp.auction_batch_id
-                WHERE b.auction_id = $1 AND imp.status = 'PUBLISHED'
+                WHERE b.auction_id = $1
+                  AND imp.status = 'PUBLISHED'
+                  AND ($2::UUID IS NULL OR imp.auction_batch_id = $2)
             ) AS total_sheets,
             COUNT(ai.id)::BIGINT AS total_listings,
             COUNT(iw.auction_item_id)::BIGINT AS listings_with_bids,
             (
                 SELECT COUNT(DISTINCT bi.customer_id)::BIGINT
                 FROM bid_items bi
+                JOIN auction_items ai_p ON ai_p.id = bi.auction_item_id
                 WHERE bi.auction_id = $1
                   AND bi.status IN ('submitted', 'revised', 'locked')
+                  AND ($2::UUID IS NULL OR ai_p.auction_batch_id = $2)
             ) AS participating_customers,
             COALESCE(SUM(iw.bid_count), 0)::BIGINT AS total_active_bids,
             COUNT(*) FILTER (WHERE COALESCE(iw.tied_count, 0) > 1)::BIGINT AS tied_listings,
@@ -1212,30 +1325,35 @@ pub async fn fetch_admin_auction_bid_overview(
         FROM auction_items ai
         LEFT JOIN item_winners iw ON iw.auction_item_id = ai.id
         WHERE ai.auction_id = $1
+          AND ($2::UUID IS NULL OR ai.auction_batch_id = $2)
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_one(pool)
     .await?;
     Ok(row)
 }
 
-/// Admin per-sheet bid summary across all published imports in an auction.
+/// Admin per-sheet bid summary across published imports in an auction (optionally filtered by batch).
 pub async fn list_admin_bid_sheet_summaries(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<AdminBidSheetSummaryRow>> {
     let rows = sqlx::query_as::<_, AdminBidSheetSummaryRow>(
         r#"
         WITH item_winners AS (
             SELECT
-                auction_item_id,
-                MAX(CASE WHEN rn = 1 THEN amount END) AS winning_price,
+                r.auction_item_id,
+                MAX(CASE WHEN r.rn = 1 THEN r.amount END) AS winning_price,
                 COUNT(*)::BIGINT AS bid_count,
-                COUNT(*) FILTER (WHERE rank_amount = max_rank_amount)::BIGINT AS tied_count
-            FROM ranked_active_bids
-            WHERE auction_id = $1
-            GROUP BY auction_item_id
+                COUNT(*) FILTER (WHERE r.rank_amount = r.max_rank_amount)::BIGINT AS tied_count
+            FROM ranked_active_bids r
+            JOIN auction_items ai_w ON ai_w.id = r.auction_item_id
+            WHERE r.auction_id = $1
+              AND ($2::UUID IS NULL OR ai_w.auction_batch_id = $2)
+            GROUP BY r.auction_item_id
         )
         SELECT
             imp.id AS import_id,
@@ -1264,6 +1382,7 @@ pub async fn list_admin_bid_sheet_summaries(
         LEFT JOIN item_winners iw ON iw.auction_item_id = ai.id
         WHERE b.auction_id = $1
           AND imp.status = 'PUBLISHED'
+          AND ($2::UUID IS NULL OR imp.auction_batch_id = $2)
         GROUP BY
             imp.id,
             imp.auction_batch_id,
@@ -1277,6 +1396,7 @@ pub async fn list_admin_bid_sheet_summaries(
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -1289,6 +1409,11 @@ fn push_admin_aggregated_filters(
 ) {
     qb.push(" WHERE ai.auction_id = ");
     qb.push_bind(auction_id);
+
+    if let Some(bid) = query.auction_batch_id {
+        qb.push(" AND ai.auction_batch_id = ");
+        qb.push_bind(bid);
+    }
 
     if let Some(imp_id) = query.import_id {
         qb.push(" AND ai.import_id = ");
@@ -1456,6 +1581,7 @@ pub async fn list_admin_aggregated_bids(
 pub async fn fetch_all_aggregated_bids_for_export(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     import_id: Option<Uuid>,
     include_unbid_rows: bool,
 ) -> AppResult<Vec<AdminAggregatedBidRow>> {
@@ -1503,6 +1629,10 @@ pub async fn fetch_all_aggregated_bids_for_export(
     );
     qb.push_bind(auction_id);
 
+    if let Some(bid) = auction_batch_id {
+        qb.push(" AND ai.auction_batch_id = ");
+        qb.push_bind(bid);
+    }
     if let Some(imp_id) = import_id {
         qb.push(" AND ai.import_id = ");
         qb.push_bind(imp_id);
@@ -1526,6 +1656,7 @@ pub async fn fetch_all_aggregated_bids_for_export(
 pub async fn fetch_all_bid_details_for_export(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
     import_id: Option<Uuid>,
 ) -> AppResult<Vec<AdminAllBidDetailRow>> {
     let mut qb = QueryBuilder::<Postgres>::new(
@@ -1560,6 +1691,10 @@ pub async fn fetch_all_bid_details_for_export(
     qb.push_bind(auction_id);
     qb.push(" AND bi.status IN ('submitted', 'revised', 'locked')");
 
+    if let Some(bid) = auction_batch_id {
+        qb.push(" AND ai.auction_batch_id = ");
+        qb.push_bind(bid);
+    }
     if let Some(imp_id) = import_id {
         qb.push(" AND COALESCE(bi.import_id, ai.import_id) = ");
         qb.push_bind(imp_id);
@@ -1732,7 +1867,11 @@ pub async fn set_submission_price_in_tx(
 }
 
 /// Current winner rule and how many listings would go to a different bidder under the other rule.
-pub async fn fetch_winner_rule(pool: &DbPool, auction_id: Uuid) -> AppResult<(String, i64)> {
+pub async fn fetch_winner_rule(
+    pool: &DbPool,
+    auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
+) -> AppResult<(String, i64)> {
     Ok(sqlx::query_as(
         r#"
         SELECT
@@ -1741,13 +1880,15 @@ pub async fn fetch_winner_rule(pool: &DbPool, auction_id: Uuid) -> AppResult<(St
                 SELECT COUNT(*)::BIGINT
                 FROM (
                     SELECT
-                        auction_item_id,
-                        (ARRAY_AGG(bid_item_id ORDER BY amount DESC, submitted_at, bid_item_id))[1] AS by_bid,
-                        (ARRAY_AGG(bid_item_id ORDER BY net_amount DESC, submitted_at, bid_item_id))[1] AS by_net
-                    FROM ranked_active_bids
-                    WHERE auction_id = $1
-                    GROUP BY auction_item_id
-                    HAVING NOT BOOL_OR(is_forced)
+                        r.auction_item_id,
+                        (ARRAY_AGG(r.bid_item_id ORDER BY r.amount DESC, r.submitted_at, r.bid_item_id))[1] AS by_bid,
+                        (ARRAY_AGG(r.bid_item_id ORDER BY r.net_amount DESC, r.submitted_at, r.bid_item_id))[1] AS by_net
+                    FROM ranked_active_bids r
+                    JOIN auction_items ai ON ai.id = r.auction_item_id
+                    WHERE r.auction_id = $1
+                      AND ($2::UUID IS NULL OR ai.auction_batch_id = $2)
+                    GROUP BY r.auction_item_id
+                    HAVING NOT BOOL_OR(r.is_forced)
                 ) lots
                 WHERE by_bid <> by_net
             )
@@ -1756,6 +1897,7 @@ pub async fn fetch_winner_rule(pool: &DbPool, auction_id: Uuid) -> AppResult<(St
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_one(pool)
     .await?)
 }
@@ -1791,10 +1933,11 @@ pub async fn set_winner_rule_in_tx(
     Ok(())
 }
 
-/// Everyone with an active bid in the auction, so commission can be set per bidder.
+/// Everyone with an active bid in the auction (or selected batch), so commission can be set per bidder.
 pub async fn list_auction_bidders(
     pool: &DbPool,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<(Uuid, String, bool)>> {
     Ok(sqlx::query_as(
         r#"
@@ -1805,19 +1948,26 @@ pub async fn list_auction_bidders(
         FROM users u
         LEFT JOIN bidder_profiles bp ON bp.customer_id = u.id
         WHERE EXISTS (
-            SELECT 1 FROM bid_items bi
+            SELECT 1
+            FROM bid_items bi
+            JOIN auction_items ai ON ai.id = bi.auction_item_id
             WHERE bi.auction_id = $1
               AND bi.customer_id = u.id
               AND bi.status IN ('submitted', 'revised', 'locked')
+              AND ($2::UUID IS NULL OR ai.auction_batch_id = $2)
         )
-        OR EXISTS (
-            SELECT 1 FROM auction_bid_deductions d
-            WHERE d.auction_id = $1 AND d.customer_id = u.id
+        OR (
+            $2::UUID IS NULL
+            AND EXISTS (
+                SELECT 1 FROM auction_bid_deductions d
+                WHERE d.auction_id = $1 AND d.customer_id = u.id
+            )
         )
         ORDER BY LOWER(COALESCE(NULLIF(bp.short_name, ''), NULLIF(u.username, ''), u.email))
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(pool)
     .await?)
 }
@@ -1849,10 +1999,11 @@ pub async fn list_auction_deductions(
     Ok(rows)
 }
 
-/// Verify which published `import_id`s belong to an auction inside a transaction.
+/// Verify which published `import_id`s belong to an auction (and optional batch) inside a transaction.
 pub async fn list_published_import_ids_for_auction_in_tx(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
+    auction_batch_id: Option<Uuid>,
 ) -> AppResult<Vec<Uuid>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         r#"
@@ -1860,37 +2011,79 @@ pub async fn list_published_import_ids_for_auction_in_tx(
         FROM imports imp
         JOIN auction_batches b ON b.id = imp.auction_batch_id
         WHERE b.auction_id = $1
+          AND ($2::UUID IS NULL OR imp.auction_batch_id = $2)
           AND imp.status = 'PUBLISHED'
         "#,
     )
     .bind(auction_id)
+    .bind(auction_batch_id)
     .fetch_all(&mut **tx)
     .await?;
     Ok(ids)
 }
 
-/// Atomically replace an auction's global & per-file invisible deduction rules.
+/// Atomically replace an auction's (or chosen batch's) global & per-file invisible deduction rules.
+#[allow(clippy::too_many_arguments)]
 pub async fn replace_auction_deductions_in_tx(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
+    scoped_batch_id: Option<Uuid>,
     global_deduction: Option<Decimal>,
     file_deductions: &[(Uuid, Decimal)],
     customer_deductions: Option<&[(Uuid, Decimal)]>,
+    touched_customer_ids: Option<&[Uuid]>,
     notes: Option<&str>,
     updated_by: Uuid,
 ) -> AppResult<()> {
-    // Per-bidder rules survive when the caller does not mention them.
-    sqlx::query(
-        r#"
-        DELETE FROM auction_bid_deductions
-        WHERE auction_id = $1
-          AND (customer_id IS NULL OR $2)
-        "#,
-    )
-    .bind(auction_id)
-    .bind(customer_deductions.is_some())
-    .execute(&mut **tx)
-    .await?;
+    if let Some(batch_id) = scoped_batch_id {
+        // Only replace global + per-file rules belonging to the selected batch so other batches remain untouched.
+        sqlx::query(
+            r#"
+            DELETE FROM auction_bid_deductions
+            WHERE auction_id = $1
+              AND customer_id IS NULL
+              AND (
+                  import_id IS NULL
+                  OR import_id IN (
+                      SELECT id FROM imports WHERE auction_batch_id = $2
+                  )
+              )
+            "#,
+        )
+        .bind(auction_id)
+        .bind(batch_id)
+        .execute(&mut **tx)
+        .await?;
+
+        if let Some(ids) = touched_customer_ids {
+            if !ids.is_empty() {
+                sqlx::query(
+                    r#"
+                    DELETE FROM auction_bid_deductions
+                    WHERE auction_id = $1
+                      AND customer_id = ANY($2)
+                    "#,
+                )
+                .bind(auction_id)
+                .bind(ids)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    } else {
+        // Per-bidder rules survive when the caller does not mention them.
+        sqlx::query(
+            r#"
+            DELETE FROM auction_bid_deductions
+            WHERE auction_id = $1
+              AND (customer_id IS NULL OR $2)
+            "#,
+        )
+        .bind(auction_id)
+        .bind(customer_deductions.is_some())
+        .execute(&mut **tx)
+        .await?;
+    }
 
     for &(customer_id, amount) in customer_deductions.unwrap_or_default() {
         sqlx::query(
@@ -1960,19 +2153,45 @@ pub async fn replace_auction_deductions_in_tx(
     Ok(())
 }
 
-/// Remove all global & per-file deductions for an auction.
+/// Remove global & per-file deductions for an auction (or scoped strictly to a batch's sheets & bidders).
 pub async fn clear_auction_deductions_in_tx(
     tx: &mut DbTransaction<'_>,
     auction_id: Uuid,
+    scoped_batch_id: Option<Uuid>,
 ) -> AppResult<u64> {
-    let res = sqlx::query(
-        r#"
-        DELETE FROM auction_bid_deductions
-        WHERE auction_id = $1
-        "#,
-    )
-    .bind(auction_id)
-    .execute(&mut **tx)
-    .await?;
+    let res = if let Some(batch_id) = scoped_batch_id {
+        sqlx::query(
+            r#"
+            DELETE FROM auction_bid_deductions
+            WHERE auction_id = $1
+              AND (
+                  (import_id IS NULL AND customer_id IS NULL)
+                  OR import_id IN (SELECT id FROM imports WHERE auction_batch_id = $2)
+                  OR customer_id IN (
+                      SELECT DISTINCT bi.customer_id
+                      FROM bid_items bi
+                      JOIN auction_items ai ON ai.id = bi.auction_item_id
+                      WHERE bi.auction_id = $1
+                        AND ai.auction_batch_id = $2
+                        AND bi.status IN ('submitted', 'revised', 'locked')
+                  )
+              )
+            "#,
+        )
+        .bind(auction_id)
+        .bind(batch_id)
+        .execute(&mut **tx)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            DELETE FROM auction_bid_deductions
+            WHERE auction_id = $1
+            "#,
+        )
+        .bind(auction_id)
+        .execute(&mut **tx)
+        .await?
+    };
     Ok(res.rows_affected())
 }
